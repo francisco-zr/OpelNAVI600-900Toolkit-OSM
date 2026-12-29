@@ -1,0 +1,228 @@
+# procnav_emu.py — run ProcNav functions on a PC
+
+`tools/emu/procnav_emu.py` loads `ProcNav.elf` from firmware v2.08 into a
+[Unicorn](https://www.unicorn-engine.org/) MIPS64 little-endian CPU (NEC VR5432
+model) and calls single functions. It is a test bench for checking our map
+decoders and encoders against the radio's own code. It does not boot the
+system and draws nothing.
+
+The firmware is **not** in this repository. Extract your own `ProcNav.elf`
+with `tools/xozl_tool.py` and pass its path.
+
+```bash
+pip install unicorn capstone
+```
+
+```python
+from procnav_emu import ProcNav
+emu = ProcNav('/path/to/ProcNav.elf')
+buf = emu.alloc(0x100, b'...')
+ret = emu.call(0x11c534, buf)          # args 1-4 in $a0-$a3, others on the stack
+```
+
+## How it works
+
+- `ProcNav.elf` is a 32-bit MIPS IV executable for the O64 ABI (`e_flags`
+  `0x30982001`): 64-bit registers and 32-bit pointers. Arguments 5 and up go
+  in the caller's stack at `sp+0x20`, `sp+0x28`, … in 8-byte slots.
+- Both `PT_LOAD` segments are mapped at their link addresses. The stack, a
+  bump heap and a return page are mapped above them.
+- `malloc` (`0x7fb778`) and `free` (`0x7fb970`) run in Python. Trace and log
+  functions return 0.
+- System calls go through stubs ending in `syscall 0x26` with the service code
+  in `$v0` (for example `0x7fbb70`). Any system call, or a jump into
+  `_Unwind_Resume` (`0x808060`), stops the run with an error naming it.
+
+## v2.08 addresses found so far
+
+Function bounds come from `.eh_frame`, which covers 57,304 functions (84 % of
+`.text`). Small leaf functions have no entry there.
+
+| Address | Function |
+|---|---|
+| `0x7fbb48` → `0x803844` | `memcpy` |
+| `0x7fbb68` → `0x8037d8` | `memset` |
+| `0x11c534` | builds the four CPRNAV_2 code tables (4 × 0x2c bytes) |
+| `0x11bae8` | builds one code table `(table, index)` |
+| `0x11464c` | initialises a block decoder state `(state, tables)` |
+| `0x114694` | reads n bits from the stream (LSB first, refilled 32 bits at a time) |
+| `0x114768` | reads the block header (u16 pair, u32 pair for 64 KiB blocks) |
+| `0x1147f4` | selects the code table |
+| `0x11481c` | `decode_block(state, src, dst, dst_len, block_size, mode)` → 1 if OK |
+| `0x11c808` | parses and checks the CPRNAV_2 file header |
+| `0x9a19c` | `dev_CompressionDecorator` read state machine |
+| `0x18d6e4` | route calculation: converts one raw road block to its internal form `(conv, block, block2 or 0, key8, &status)`; `conv+0xc` = 128 KiB output buffer |
+| `0x184ea4` | lookup in the country/class table at `conv+0x10` (entries of 0x84 bytes, u16 key, returns byte +2) |
+| `0x190118` | lookup in the second resource at `conv+0x14`: `nav_root.dat` record `0x2b` |
+| `0x187b78`, `0x187be4` | converter constructor and initialiser `(conv, size, country_table, resource2, byte, &status)` |
+| `0x185134`, `0x185b14` | country table constructor and loader (records `0x16` and `0x39` of `nav_root.dat`) |
+| `0x1900a4`, `0x190334` | second resource constructor and loader (`nav_root.dat` record `0x2b`) |
+| `0x2f8108` | route search core loop (12.7 KiB), called from `rc_calc_control` |
+| `0x2f4a5c` | turn-ban test `(node, …, arm A, arm B)`: bit `(A−1)·n + (B−1)` |
+| `0x2f6dd8` | arm passability: `f1` bits 11/12, and bit 4 or 5 depending on which end the node is |
+| `0x20f6bc` | mixes three cost components with the route profile's weights |
+| `0x184f3c` | country table lookup → pointer to the 0x84-byte entry |
+| `0x185848`, `0x1859d4` | copy default speed pairs into the profile; speed of one link by class and urban flag |
+| `0x181bac` | position of a link number in a node's arm list |
+| `0x179f2c`, `0x17e0c0` | static initialiser of the route database cache (`RCalcDatabase`, global at `0xfbf9b8`) and its init |
+| `0x181364` | get a road block from the cache by its 8-byte key; on a miss loads it via `0x180668` and inserts it with vtable slot 28 (`0x1816b0`) |
+| `0x217ae8`, `0x2193e4` | route process constructor (object of 0x67a8 bytes) and its thread init (member allocations) |
+| `0x3262e0` | route process state machine; state at `+0x1ce8`, handlers in the table at `0xbf1a74` |
+| `0x325f84`, `0x320584`, `0x32170c`, `0x324be4` | states 1 (start job), 5 (glue area around the start), 8 (calculate), 9 (build the route list) |
+| `0x2f0254` | calculation main, called by state 8 |
+| `0x20f584` | lookup in the per-country speed profile of the route options (`proc+0x2010`) |
+| `0x20fe18` | time of a route element from the speed profile |
+| `0xb64b10` | finds a typed record `(u16 size, u16 type)` in a list given by a (u16 offset, u16 count) pair |
+| `0xb66910`, `0xb66814` | copy root header records `0x16` and `0x39` |
+| `0xb67060` | copies a root data block (record `0x2b`) |
+| `0xb64bb4` | finds a block section by number via the header's mask (+0x16) and table offset (+0x18) |
+
+Decoder state: `+0` tables, `+4` bit stream, `+8` literals, `+0xc` output,
+`+0x10` output length, `+0x1c`/`+0x20` bit count and buffer, `+0x24`–`+0x2c`
+from the table, `+0x30` zero fill.
+
+## Where the road network is read
+
+- Map database readers: `components/mdbcomp/RoadData*` (about `0x2c0000`–`0x2f0000`). Route
+  calculation: `components/rccomp` (about `0x180000`–`0x360000`).
+- `0x18d6e4` is the only function in the binary that reads the road-block header fields +0x11 and
+  +0x14 to +0x19. With an empty country table it runs through all 375 links of a Tortosa detail block
+  and then stops at `0x190118`, which needs the second resource.
+- With the country table and record `0x2b` loaded by the firmware's own loaders, the converter
+  completes on a Tortosa detail block: it returns status 0 and builds a 32 KiB internal block from
+  375 links and 266 nodes. The country lookup returns only one flag byte. Speeds are used later, in
+  route calculation.
+- The FPU must be on (Status CU1 and FR): the country loader uses doubles. The MIPS IV FPU
+  extensions (`madd.d`, `ldxc1`, `cvt.d.l`, …) also need the XX bit (Status bit 31): without it
+  Unicorn raises "reserved instruction" on them.
+- A trace format in the firmware lists, per link: `nat` (country), `up'cl` (class), `likm`,
+  `a'speed` (average speed) and `s'lim'ad`. Speed is therefore a per-link value in the firmware's
+  model, not only a class default.
+
+## Full route calculation
+
+`tools/navmap/rcalc/rcalc_run.py` runs the radio's own route process on a
+PC, from a start and a destination link to the finished route list:
+
+1. The route database cache is built with the firmware's static initialiser. Road blocks are loaded
+   on demand: the loader `0x180668` is replaced by Python, which converts the block with the
+   firmware's converter (`0x18d6e4`) and inserts it through the cache's own insert method.
+2. The route process object is built with its constructor and the member allocations of its thread
+   init. Messages to other threads are logged and not sent.
+3. The job is written directly into the process: the two location descriptors (start at `+0x1d14`,
+   destination at `+0x1e04`), handles and database id at `+0x1c70`, the route type shares at
+   `+0x1f10` (+0x3d fast, +0x3e short, +0x3f green, in %) and the per-country speed profile at
+   `+0x2010`. In the radio the job comes from the HMI in a message handled by state 0.
+4. States 1, 5, 8 and 9 run in turn. State 9 builds the route list; with the trace flag on it also
+   prints the summary (`found a route … length … time …`).
+
+Location descriptor (0xf0 bytes):
+
+| Offset | Content |
+|---|---|
+| `+0x6c` | array of sub-locations (12 bytes: longitude, latitude in units of 360°/2³², two u16) |
+| `+0x84` | array of road blocks (16 bytes: 8-byte key, level byte, u32 number of entry points in this block) |
+| `+0x9c` | array of entry points (28 bytes: `+8` resistance, `+0xc` ROSA, `+0x10` GBWZ, `+0x11` position along the link in %, `+0x16` block index, `+0x18` link number, bit 15 = direction) |
+
+Each array is `{+0 memory, +4 size in bytes, +8 direction 1, +0xc count, +0x14 init byte 1}`.
+
+Route list: a container (flag `0x20000` at `+0x44`) holds one sub-list per level at
+`+0xc0 + 0x3c·level`. A leaf holds a u16 count at `+0x7a` and elements of 0x74 bytes at
+`list + u32(+0x6c)`. Element fields found so far:
+
+| Offset | Content |
+|---|---|
+| `+0` | u16 link number in its road block (bit 15 = travelled against the link direction) |
+| `+4` | u32; 0 on a marker element where the route changes network level (its coordinates are 0) |
+| `+0x24` | i32 lon, i32 lat of the link's **end point** in the direction of travel (360°/2³² units) |
+| `+0x2c` | u32 distance still to go to the destination, in length units of about 2.39 m |
+| `+0x30` | u32 time still to go, probably in seconds |
+
+Link numbers are local to each road block, and a link on a block border exists in both blocks, so
+an element is identified by its number together with its end point. On longer trips the route
+climbs to the main-road network: between two marker elements its links belong to the main-road
+blocks (section mask `0x53f`), which are much longer (one link of 2.6 km on a Tortosa trip). The last
+element repeats the final link and marks the destination point.
+
+Without a speed profile the calculation still finishes, but state 9 cannot time the route list
+(status `0x22800001`). With the three route type shares at 0 and the per-block entry point count
+at 0, the calculation ran but the route list came out empty; which of the two caused it was not
+tested separately.
+
+## Search hierarchy
+
+The trace of a long trip names seven search stages, one call of the search loop `0x2f8108` each:
+`L*0 <-- L*1 <-- L*2 <-- D*3 <-- D*2 <-- D*1 <-- D*0`. The search starts at the destination (D),
+climbs the network levels 0 to 3, then comes down again to the start (L).
+
+All road blocks are chosen and loaded in state 5 (the "glue area", `0x3205f0`), before the search
+starts. The driver is `0x312174`; its second argument is the glue object. That object has two sides
+(`+0xc` and `+0x10f0`). Each side holds one set per level, at `side + 0x14 + 0x434·level`. The set's
+container is at `+0x20` and holds:
+
+- a u16 count at `+0xe`;
+- a u8 header size in words at `+0x10`;
+- 16-byte entries at `+4·header`, each an 8-byte block key followed by flags.
+
+On a 12.6 km trip the sets held 16 detail blocks around the start and destination, 4 main-road
+(level 1) blocks, and 2 blocks each at levels 2 and 3. These upper-level blocks are in `nav00001.dat`.
+The detail blocks were:
+
+- the start and destination blocks;
+- some of their neighbours;
+- a second ring added by `0x30f554`.
+
+Running only states 1 and 5 takes about 16 s, against about 3 minutes for the whole calculation. It
+gives the radio's own selection.
+
+What this means for the route:
+
+- Detail roads are used only inside the selected detail blocks. Blocks overlap, so a road counts
+  if any of its copies lies in one of them.
+- Everywhere else the route uses main-road (level-1) links. A level-1 link costs as much as its
+  member detail links, plus the turns between them. Its member list can skip short pieces, and the
+  short connector roads between two level-1 links appear in no member list. The radio counts both
+  inside the level-1 link.
+- A detail-only search therefore finds routes the radio cannot see. On one 12.6 km trip it found a
+  route 20 s faster through a block the radio had not loaded.
+
+A router built on these rules produced the radio's route on 38 of 39 test trips: 37 with the same
+links, and one that takes the same roads through their copies in another block. The last one is an exact cost tie: two ways
+round the same city block, with the same link lengths and turn costs in a different order.
+
+## Start and destination on block borders and inside junctions
+
+- **Block borders.** A link on a block border has a copy in each block. The copy carries `f0` bits 14
+  and 15, and the radio translates it to the original. `radio_route` gives the radio every copy of
+  the start and destination links, as map matching would. This changed none of the test routes.
+- **Junction-internal links** are links inside a junction, marked by `f1` bit 1. When the start is on
+  one of them, state 5 adds the junction node behind it as an extra start point (a "ZeroCell" in the
+  job trace). The emulated radio then either builds a detour of 2 to 3 minutes, in one case through a
+  one-way link driven backwards, or finds no route (state 9 ends in state 6).
+  - This happened on all 5 such starts tried, and on none of the 39 ordinary test trips.
+  - It is the radio's own code. Whether its map matching ever places the car on such a link has not
+    been checked, so it is a point to watch in the car test.
+  - Test trips should not start or end on these links.
+
+## Unicorn pitfall: hooks and delay slots
+
+Unicorn 2.1.4 mis-executes some **branch-likely** instructions (`beql`, `bnel`) when a hook is set:
+
+- Any `UC_HOOK_MEM_WRITE` hook, even one that does nothing, changes ProcNav's results. In the item fill loop at
+  `0x34dc88` the store sits in the delay slot of a `bnel`. With the hook, the restart after the store runs the
+  loop counter twice, so only every other item is filled (219 of 438). Without hooks the loop is correct.
+- A code hook placed on a delay slot is unsafe for the same reason.
+
+`ProcNav` therefore wraps `uc.hook_add`. It raises `EmuError` for a code hook of fewer than 0x100 bytes that
+starts on a delay slot (`ProcNav.in_delay_slot(addr)` decodes the instruction before it). It warns for memory
+read/write hooks, unless `EMU_ALLOW_MEM_HOOKS` is set. Diagnose with code hooks on ordinary instructions
+only. The validated results (all checks below) come from runs without memory hooks.
+
+## Checks
+
+- **CPRNAV_2.** 161 files from every folder of a 2019 Europe card (the largest
+  and one random file per folder), 41,326 blocks. The firmware's
+  `decode_block` gives output identical to `tools/cprnav.py` in every block.
+- **Route block converter.** `0x18d6e4` run on all 380 road blocks of three Tortosa tiles: links,
+  nodes, coordinates, adjacency and turn-ban records agree 100 % with our decoder (details in
+  `sd_map_format.md`).
