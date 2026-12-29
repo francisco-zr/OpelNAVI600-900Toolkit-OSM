@@ -11,3 +11,21 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Map SD card images, card IDs and extracted map data (keep outside the repo)
+*.img
+*.mapfile
+*.cid
+sd_images/
+Original Firmware Isos/
+Patched Firmware Isos/
+
+# Map work outputs and inputs (private data stays in $OPELNAVI_DATA)
+tools/navmap/**/out/
+*.pkl
+*.pbf
+*.osm
+*.elf
+nav*.dat
+*.log
+factors.json

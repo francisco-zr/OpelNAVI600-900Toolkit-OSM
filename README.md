@@ -1,4 +1,12 @@
-# Opel Navi 600/900 Firmware Toolkit
+# Opel Navi 600/900 Firmware Toolkit — OSM maps fork
+
+> **About this fork.** This is a fork of
+> [mbosschaart/OpelNAVI600-900Toolkit](https://github.com/mbosschaart/OpelNAVI600-900Toolkit). It adds
+> work on the **navigation map SD card**: the map file format, an emulator that runs the radio's own route
+> calculation on a PC, and a generator that builds road data from **OpenStreetMap**. The goal is up-to-date
+> maps for units that no longer get updates. Map work is in [`tools/navmap/`](tools/navmap/README.md); notes
+> for coding agents are in [`AGENTS.md`](AGENTS.md). It is work in progress and **not ready for use in a car**.
+> No map data, firmware or card images are included, and none should ever be committed.
 
 > **WARNING:** These scripts are provided for educational purposes only, and use of them is solely the risk of the user. **YOU MAY BRICK YOUR UNIT REQUIRING PROFESSIONAL RECOVERY.**
 
@@ -39,6 +47,11 @@ This toolkit cracks that format open.
 │   ├── build_patch.sh             End-to-end iPod patch build script
 │   ├── build_backup_iso.py        NAND backup ISO builder (copies NAND → USB)
 │   ├── cco_tool.py                CCO/dialog blob decoder (ULI type=2, LZSS)
+│   ├── cprnav.py                  CPRNAV_2 map file codec (unpack / pack)
+│   ├── sd_map_inspect.py          Read-only map SD card inspector (scan / compare)
+│   ├── tests/                     Unit tests (python3 -m unittest discover -s tools/tests)
+│   ├── emu/procnav_emu.py         Run ProcNav (v2.08) functions on a PC (Unicorn, MIPS64)
+│   ├── navmap/                    Map work: decoders, emulated route calculation, OSM generator
 │   └── docs/                      Detailed documentation per tool
 │       ├── xozl_tool_README.md                XOZL format spec + usage guide
 │       ├── disasm_README.md                   Disassembly tools guide + examples
@@ -52,7 +65,11 @@ This toolkit cracks that format open.
 │       ├── build_patch_README.md              Build pipeline documentation
 │       ├── build_iso_README.md                ISO builder usage + format spec
 │       ├── build_backup_iso_README.md         NAND backup ISO builder docs
-│       └── cco_tool_README.md                 CCO/dialog blob decoder docs
+│       ├── cco_tool_README.md                 CCO/dialog blob decoder docs
+│       ├── cprnav_README.md                   CPRNAV_2 format spec + codec usage
+│       ├── sd_map_inspect_README.md           SD imaging procedure + inspector usage
+│       ├── sd_map_format.md                   Map SD card format notes (confirmed vs open)
+│       └── procnav_emu_README.md              ProcNav emulator + route calculation notes
 │
 ├── 208_source/                    Firmware analysis output (v2.08)
 │   ├── MODULES.md                 Complete module reference — what each
@@ -361,6 +378,54 @@ python3 tools/cco_tool.py decode dialog.cco.bin output.bin
 ```
 
 Documentation: [`tools/docs/cco_tool_README.md`](tools/docs/cco_tool_README.md)
+
+### cprnav.py — CPRNAV_2 Map File Codec
+
+Unpacks and packs the Bosch `CPRNAV_2` container used by files on the
+navigation map SD card. The firmware's reader is the DAPI component in
+`ProcNav.elf`. Independent pure-Python implementation with a compressor for
+round-trip tests and unit tests (`tools/tests/test_cprnav.py`).
+
+```bash
+python3 tools/cprnav.py info cryptnav/            # headers
+python3 tools/cprnav.py verify cryptnav/          # decode all, write nothing
+python3 tools/cprnav.py decompress IN OUT
+python3 tools/cprnav.py compress IN OUT --table 0
+```
+
+Documentation: [`tools/docs/cprnav_README.md`](tools/docs/cprnav_README.md)
+
+### sd_map_inspect.py — Map SD Card Inspector
+
+Read-only analysis of a copy of the map SD card: inventory, file kinds,
+entropy, the files the firmware opens, CPRNAV_2 decode tests, and a
+comparison of two map versions. The documentation includes a safe imaging
+procedure for the card.
+
+```bash
+python3 tools/sd_map_inspect.py scan sd2016_files/ --verify 3 --json r2016.json
+python3 tools/sd_map_inspect.py compare sd2016_files/ sd2019_files/ --hash
+python3 tools/sd_map_inspect.py extract sd2016_files/ sd2016_unpacked/
+```
+
+Documentation: [`tools/docs/sd_map_inspect_README.md`](tools/docs/sd_map_inspect_README.md),
+format notes: [`tools/docs/sd_map_format.md`](tools/docs/sd_map_format.md)
+
+### procnav_emu.py and navmap — Route Calculation on a PC, Maps from OSM
+
+`tools/emu/procnav_emu.py` loads `ProcNav.elf` (v2.08) into Unicorn and runs single functions: the map
+decompressor, the road-block converter, and the whole route process. `tools/navmap/` builds on it:
+
+- block decoders;
+- PC routers that give the radio's route on 38 of 39 test trips (the last one is an exact cost tie);
+- a generator that rebuilds the road blocks of an area from OpenStreetMap; the radio's own code, run in the
+  emulator, accepts the generated blocks and routes on them.
+
+Private data (card copy, firmware ELF, OSM extracts, outputs) stays in a folder outside the repository,
+set by `OPELNAVI_DATA`.
+
+Documentation: [`tools/navmap/README.md`](tools/navmap/README.md),
+[`tools/docs/procnav_emu_README.md`](tools/docs/procnav_emu_README.md)
 
 ---
 
