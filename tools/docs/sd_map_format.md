@@ -628,6 +628,16 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
 - Node size/type records (`0x0f` turn costs, `0x77` turn bans) must have an **even total size**. Pad inside
   the payload. An odd size makes the converter jump to address 0 (`0x18ecd8`). The card bans U-turns at most
   nodes with a `0x77` record (2 arms: payload `02 09`).
+- **Level-1 instance kinds** (main blocks, around Tortosa): only owner (0), copy (4) and external (5); no
+  kind 6/7. Order: owners, copies, externals. A level-1 copy has the owner's `f0` (kind bits 4), `f1` and
+  `f2`, an `f3` of its own (0x100–0xf00, meaning unknown), two nodes with arms `0x800`/`0x8800`, lists 3 and
+  4, often 2, sometimes 0, never 5 (shape). Externals: kind 5, `f3 = 0`, one node, always list 3.
+- **Members by kind** (24,000 list-3 entries, no exception): owners and copies list detail owners and copies
+  (kinds 0/4/6) only; externals list detail externals (kinds 5/7) only. So the main block of a child holding
+  a copy of a member holds the level-1 link as a copy. In the emulator, the last detail search is seeded from
+  these members; an external listing copies left out the seed and the route walk failed (state 9 → 6).
+- **Blocks sharing a node are neighbours** (section 3) on the card. If two non-neighbour blocks met at a node,
+  neither could hold the other's link there, and the node would be a dead end for the radio.
 - External links on the card copy the target's `f0` flags (`0xe000 | f0 & 0x1fff`) and its `f1`, have
   `f3 = 0`, and carry list 2 when the target is a level-1 member.
 

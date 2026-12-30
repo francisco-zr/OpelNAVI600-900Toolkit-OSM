@@ -274,6 +274,43 @@ def fold_links(links, pos, owner):
     return out
 
 
+def fix_nonneighbours(links, by_node, owner, card, inset, sub, l2links):
+    """Move links so that the blocks meeting at a node are neighbours of each other (see the call). A link moves to
+    a regenerated block that is a neighbour of every other block at both its ends and addresses its points; a
+    level-2 course link only within its main block; kept card links do not move. Shortest link first.
+    Returns (links moved, nodes still joining blocks that are not neighbours)."""
+    cache = {}
+    def mutual(x, y):
+        if x == y: return True
+        if (x, y) not in cache:
+            def has(a, b): return any(card.key_block(hd[:8]) == b for hd, tl, pay in card.model(*a).get('s3', []))
+            cache[(x, y)] = cache[(y, x)] = has(x, y) and has(y, x)
+        return cache[(x, y)]
+    def bad(n):
+        bl = sorted({links[i]['blk'] for i, e in by_node[n]})
+        return any(not mutual(x, y) for q, x in enumerate(bl) for y in bl[q + 1:])
+    moved = 0
+    for _ in range(8):
+        change = False
+        for n in [n for n in list(by_node) if bad(n)]:
+            if not bad(n): continue
+            cands = []
+            for i, e in by_node[n]:
+                l = links[i]
+                if l.get('raw') or l.get('orig') or l['blk'] not in inset: continue
+                others = {links[j]['blk'] for m in (l['a'], l['b']) for j, f in by_node[m] if j != i}
+                near = {card.key_block(hd[:8]) for hd, tl, pay in card.model(*l['blk']).get('s3', [])}   # or a third block
+                for C in sorted(others | near):
+                    if C == l['blk'] or C not in inset or not all(mutual(C, o) for o in others): continue
+                    if i in l2links and sub.get(C) != sub.get(l['blk']): continue
+                    if not owner.addresses(C, l['pts']): continue
+                    cands.append((l['len'], i, C))
+            if cands:
+                _, i, C = min(cands); links[i]['blk'] = C; moved += 1; change = True
+        if not change: break
+    return moved, sum(1 for n in by_node if bad(n))
+
+
 # ---------------------------------------------------------------- attributes
 CAT_WORDS = ('CARRER', 'CAMÍ', 'PLAÇA', 'AVINGUDA', 'PASSEIG', 'CARRETERA', 'RAMBLA', 'TRAVESSERA', 'RONDA', 'PASSATGE', 'VIA ')
 
@@ -455,7 +492,9 @@ def block_halos(links, by_node, per, sub, inset, mutual, stats):
     - the links outside the block on shortest routes (time) between two of its border nodes up to HALO_T;
     - the shortest paths that join the pieces of its own network (exact on the card: every such path is there).
     Only links of mutual neighbour blocks of the regenerated set, kept original copies excluded.
-    Returns {block: {link: priority}}: 0 for joins, else the time of the shortest border route using it."""
+    Returns {block: {link: priority}}, lower first: minus the time it saves on the border trips that use it (the
+    trip inside the block alone, or 1e6 s if there is none, minus the trip with it); joins first. Ranking by the
+    trip's own time instead left the only bridge across the Ebro in Tortosa (39 s) out of a dense block's halo."""
     def ok(i, b):
         l = links[i]; tb = l['blk']
         return tb != b and tb in inset and not (l.get('raw') and l['raw']['kind'] != 0) and mutual(b, tb)
@@ -475,15 +514,22 @@ def block_halos(links, by_node, per, sub, inset, mutual, stats):
         own_nodes = {n for i in ids for n in (links[i]['a'], links[i]['b'])}
         border = {n for n in own_nodes if any(i not in ids for i, e in by_node[n])}
         for s in border:
+            din = {s: 0.0}; pq = [(0.0, 0, s)]; cnt = itertools.count(1)     # the same trip inside the block only
+            while pq:
+                d, _, u = heapq.heappop(pq)
+                if d > din[u]: continue
+                for v, w, i in out_adj[u]:
+                    if i in ids and d + w < din.get(v, 1e18): din[v] = d + w; heapq.heappush(pq, (d + w, next(cnt), v))
             dist = {s: 0.0}; prev = {}; pq = [(0.0, 0, s)]; cnt = itertools.count(1)
             while pq:
                 d, _, u = heapq.heappop(pq)
                 if d > dist[u]: continue
                 if u != s and u in border:
+                    gain = din.get(u, d + 1e6) - d                              # what the copies save on this trip
                     x = u
                     while x != s:
                         x, i = prev[x]
-                        if i not in ids: H[i] = min(H.get(i, 1e18), d)
+                        if i not in ids and gain > 0: H[i] = min(H.get(i, 1e18), -gain + d / 1000.0)   # ties: shorter trip first, whole
                 for v, w, i in out_adj[u]:
                     if i not in ids and not ok(i, b): continue
                     nd = d + w
@@ -516,7 +562,7 @@ def block_halos(links, by_node, per, sub, inset, mutual, stats):
                         if nd <= HALO_JOIN and nd < dist.get(v, 1e18): dist[v] = nd; prev[v] = (u, i); heapq.heappush(pq, (nd, next(cnt), v))
             if not best: stats['halo: block pieces left unjoined'] += len(comps) - 1; break
             for i in best[1]:
-                if i not in ids: H[i] = 0.0; stats['halo: links joining pieces'] += 1
+                if i not in ids: H[i] = -1e9; stats['halo: links joining pieces'] += 1
                 par[find(links[i]['a'])] = find(links[i]['b'])
         halo[b] = H
     stats['halo links'] = sum(len(h) for h in halo.values())
@@ -704,6 +750,13 @@ def main():
     L2 = level2.plan(P2, L2T, links, by_node, pos, log=log)
     L2['stats']['level-2 course links moved to the block around them'] = level2.rehome(L2['owners'], links, sub, ranges, {b: {card.key_block(hd[:8]) for hd, tl, pay in M['s2']} for b, M in P2.items()})
     l2mem = L2['force']; l2ends = L2['ends']; log('level 2', dict(L2['stats']), 'forced level-1 links', len(l2mem))
+    # On the card, blocks that share a node are always neighbours of each other (section 3). Our blocks keep the
+    # card's neighbour lists, and a new road can cross a border between two blocks that are not neighbours: then
+    # neither can hold an instance of the other's link at the shared node, the node is a dead end in both, and the
+    # radio's search stops there (generated Tortosa trip with no route, 9 -> 6). Move such a link to a block that
+    # is a neighbour of all the blocks at both its ends and whose coordinate range takes it.
+    L2['stats']['links moved: blocks at a node not neighbours'], L2['stats']['nodes left with blocks that are not neighbours'] = \
+        fix_nonneighbours(links, by_node, owner, card, inset, sub, {i for o in L2['owners'].values() for c in (o['fw'], o['bw']) if c for i, r in c if i is not None})
     # links per block, numbered 1..n
     per = collections.defaultdict(list)
     for l in links: per[l['blk']].append(l['id'])
@@ -884,237 +937,14 @@ def main():
     dual_mem = {i for L in dual for i, rev in L['members']}
     l1alias.update(dalias); kx_ends |= {L[e] for L in dual for e in ('a', 'b')} | set(dalias)
     log('level-1 links over both carriageways', {k: v for k, v in L2['stats'].items() if 'divided' in k or 'carriageway' in k})
-    for it in range(40):
-        def l1_arms(n): return [(i, e) for i, e in by_node[n] if i in l1set]
-        why = collections.Counter()
-        def is_l1_node(n, count=False):
-            if n in kx_ends or n in l2ends: return True
-            a = l1_arms(n)
-            if len(a) != 2:
-                if count: why['arms %d' % min(len(a), 4)] += 1
-                return True
-            (i, ei), (j, ej) = a
-            li, lj = links[i], links[j]
-            if sub[li['blk']] != sub[lj['blk']]:
-                if count: why['main border'] += 1
-                return True
-            if li['f0'] & 0xff != lj['f0'] & 0xff:
-                if count: why['class change'] += 1
-                return True
-            oi, oj = li['f1'] & 0x30, lj['f1'] & 0x30
-            if (oi == 0) != (oj == 0):
-                if count: why['oneway change'] += 1
-                return True
-            if oi and oj:   # one-way chain must keep its direction: i arrives, j leaves (or reverse)
-                fwd_i = (oi == 0x10) == (ei == 1); fwd_j = (oj == 0x10) == (ej == 0)
-                if fwd_i != fwd_j:
-                    if count: why['oneway flip'] += 1
-                    return True
-            return False
-        for n in list(by_node):
-            if l1_arms(n): is_l1_node(n, True)
-        log('L1 node reasons', dict(why))
-        l1links = [dict(L) for L in kx_l1 + dual]; done = set(kx_mem) | dual_mem
-        for n in list(by_node):
-            if not is_l1_node(n): continue
-            for i, e in l1_arms(n):
-                if i in done: continue
-                chain = []; cur_n = n; ci, ce = i, e
-                while True:
-                    done.add(ci); chain.append((ci, ce == 1))          # reversed if we enter at its end
-                    l = links[ci]; nxt = l['a'] if ce == 1 else l['b']
-                    if is_l1_node(nxt): end = nxt; break
-                    ci, ce = [x for x in l1_arms(nxt) if x[0] != ci][0]
-                    if ci in done: end = nxt; break
-                l1links.append(dict(members=chain, a=l1alias.get(n, n), b=l1alias.get(end, end), main=sub[links[chain[0][0]]['blk']]))
-        # loops without L1 nodes are left out (rare)
-        l1per = collections.defaultdict(list)
-        for j, L in enumerate(l1links): l1per[L['main']].append(j)
-        l1num = {}
-        for m, js in l1per.items():
-            for k, j in enumerate(js, 1): l1num[j] = (m, k)
-        l1of = {}
-        for j, L in enumerate(l1links):
-            for i, rev in L['members']: l1of[i] = (j, rev)
-        log('level-1 links', len(l1links))
-        # ---------------- main blocks
-        fails = {}; l1f1 = {}
-        for j, L1 in enumerate(l1links):
-            ows = {(links[i]['f1'] & 0x30, rev) for i, rev in L1['members']}; f1 = 0
-            if all(o for o, r in ows) and not L1.get('flags'): f1 |= 0x10 if all((o == 0x10) != r for o, r in ows) else 0x20
-            l1f1[j] = f1 | links[L1['members'][0][0]]['f1'] & 0x4f40
-        l1_by_node = collections.defaultdict(list)
-        for j, L in enumerate(l1links): l1_by_node[L['a']].append((j, 0)); l1_by_node[L['b']].append((j, 1))
-        # pass 1: external instances of level-1 links in the other main blocks
-        plan1 = {}; inst1 = collections.defaultdict(list)
-        for m in mains:
-            M0 = card.model(*m); js = l1per.get(m, []); ownset = set(js); ext = []; extidx = {}
-            for n in dict.fromkeys(n for j in js for n in (l1links[j]['a'], l1links[j]['b'])):
-                for j, e in l1_by_node[n]:
-                    if j in ownset or j in extidx: continue
-                    if (m, j) in kx_inst: stats['kept L1 link: original instance used'] += 1; continue
-                    tm = l1links[j]['main']; ni = neighbour_index(M0, tm)
-                    if ni is None or neighbour_index(card.model(*tm), m) is None: stats['L1 join to non-neighbour skipped'] += 1; continue
-                    ext.append((j, ni)); extidx[j] = len(js) + len(ext); inst1[j].append((m, extidx[j]))
-            plan1[m] = (ext, extidx)
-        def l1f2(j):
-            L1 = l1links[j]
-            if L1.get('kept'): return FR1['keep'][L1['kept'][0]][L1['kept'][1]]['f'][2]
-            fl = L1.get('flags') or [0] * len(L1['members'])
-            return min(0xffff, sum(links[i]['f2'] for (i, rev), f in zip(L1['members'], fl) if f != 0x4000))
-        l2stats = collections.Counter()
-        l2blocks, l1par = level2.build(card, P2, L2['owners'], links, l1links, l1of, l1num, l1f2, inst1, l2stats, simplify)
-        # level-1 fringe: outer main blocks point at original level-1 links of our main blocks. Point them at our
-        # level-1 link that ends nearest to the same place; keep the original level-1 copies/externals that lead out.
-        remap1 = {}; extra4 = collections.defaultdict(bytes); nonown1 = {}; attach1 = {}; retj = {}; memfl = {}
-        for m in mains:
-            M0 = card.model(*m); js = l1per.get(m, []); ends = [(pos[l1links[j][e]], j, e) for j in js for e in ('a', 'b')]
-            ext, extidx = plan1[m]; ks = FR1['keep'].get(m, {})
-            nonown1[m] = [(k, inf) for k, inf in sorted(ks.items()) if inf and inf['kind'] not in (0, 'broken')]
-            for q, (k, inf) in enumerate(nonown1[m], 1):
-                remap1[(m, k)] = len(js) + len(ext) + q
-                for ni_, fl in inf['nodes']:
-                    p_ = fringe.node_pos(M0, ni_)
-                    cand = [(metres(p_, pos[n]), n) for n in dict.fromkeys(l1links[j][e] for j in js for e in ('a', 'b'))]
-                    attach1[(m, k, ni_)] = min(cand)[1] if cand and min(cand)[0] < 300 else ('F1', m, ni_)
-                    if isinstance(attach1[(m, k, ni_)], tuple) and attach1[(m, k, ni_)][0] == 'F1': pos[attach1[(m, k, ni_)]] = p_; stats['L1 fringe instance left unattached'] += 1
-            for k, inf in sorted(ks.items()):
-                if (m, k) in kx_of:                      # kept as it was: same link, same outer instances
-                    j = kx_of[(m, k)]; remap1[(m, k)] = js.index(j) + 1; retj[(m, k)] = j
-                    extra4[j] += b''.join(struct.pack('<HH', t, ni) for t, ni in inf['ents'] if card.key_block(M0['s3'][ni - 1][0][:8]) not in mains)
-                    continue
-                if not inf or inf['kind'] != 0 or not ends: continue
-                pa, pb = fringe.node_pos(M0, inf['a']), fringe.node_pos(M0, inf['b'])
-                d_, j, e = min(min((metres(pa, p_), j, e) for p_, j, e in ends), min((metres(pb, p_), j, e) for p_, j, e in ends))
-                stats['L1 fringe retargeted'] += 1
-                if d_ > 300: stats['L1 fringe retargeted far (>300 m)'] += 1
-                remap1[(m, k)] = js.index(j) + 1; retj[(m, k)] = j
-                extra4[j] += b''.join(struct.pack('<HH', t, ni) for t, ni in inf['ents'] if card.key_block(M0['s3'][ni - 1][0][:8]) not in mains)
-        # kept copies whose original was a level-1 link we retargeted: our link must name them in its list4
-        for m in mains:
-            for k, inf in nonown1[m]:
-                for t, ni in inf['ents']:
-                    tb = card.key_block(card.model(*m)['s3'][ni - 1][0][:8]) if 1 <= ni <= len(card.model(*m)['s3']) else None
-                    if tb in mains and not t & 0x400 and (tb, t & 0x3ff) in retj:
-                        bi = neighbour_index(card.model(*tb), m)
-                        if bi is not None: extra4[retj[(tb, t & 0x3ff)]] += struct.pack('<HH', remap1[(m, k)] | 0x400, bi)
-                        else: stats['L1 kept copy without back neighbour'] += 1
-        def remap1_ents(M, ents):
-            out = b''
-            for t, ni in ents:
-                tb = card.key_block(M['s3'][ni - 1][0][:8]) if 1 <= ni <= len(M.get('s3', [])) else None
-                if tb in mains:
-                    nt = remap1.get((tb, t & 0x3ff))
-                    if nt is None: stats['L1 fringe entry dropped'] += 1; continue
-                    t = (t & 0xfc00) | nt
-                out += struct.pack('<HH', t, ni)
-            return out
-        for m in mains:
-            M = copy.deepcopy(card.model(*m)); js = l1per.get(m, [])
-            kids = [card.key_block(hd[:8]) for hd, tl, pay in M['s2']]
-            own = {j: k for k, j in enumerate(js, 1)}
-            ext, extidx = plan1[m]; fr1 = nonown1[m]
-            nodes_here = list(dict.fromkeys([n for j in js for n in (l1links[j]['a'], l1links[j]['b'])] + [attach1[(m, k, q)] for k, inf in fr1 for q, fl in inf['nodes']]))
-            xy = [node_xy(M, pos[n]) for n in nodes_here]
-            recs4 = []
-            for n in nodes_here:
-                arms = []
-                for j, e in l1_by_node[n]:
-                    if j in own: arms.append((own[j] | (0x8000 if e else 0), j, e))
-                    elif j in extidx: arms.append((extidx[j] | 0xc00 | (0x8000 if e else 0), j, e))
-                heads = []
-                for r, j, e in arms:
-                    i, rev = l1links[j]['members'][0 if e == 0 else -1]; p = links[i]['pts']
-                    if e == 0: heads.append(heading(p[0], p[1]) if not rev else heading(p[-1], p[-2]))
-                    else: heads.append(heading(p[-1], p[-2]) if not rev else heading(p[0], p[1]))
-                for k, inf in fr1:
-                    for q, fl in inf['nodes']:
-                        if attach1[(m, k, q)] == n:
-                            arms.append((remap1[(m, k)] | fl, None, None)); heads.append(0.0)
-                extras = [(0x0f, turn_matrix(heads))] if len(arms) >= 1 else []
-                recs4.append((0, 0, 3, [extras], [a[0] for a in arms]))
-            s5 = []
-            for j in js:
-                L1 = l1links[j]; mem = b''; f2 = 0; poly = []
-                for q, (i, rev) in enumerate(L1['members']):
-                    l = links[i]; k = num[i][1]; ci = kids.index(l['blk']) + 1
-                    ow = l['f1'] & 0x30; fl = 0
-                    if ow: fl = 0x2000 if (ow == 0x10) != rev else 0x4000
-                    if L1.get('flags'): fl = L1['flags'][q]                       # both carriageways in one link
-                    if (l.get('raw') or {}).get('kind') in (4, 6): fl |= 0x400     # member flags follow the target, as in list 4
-                    mem += struct.pack('<HH', k | (0x8000 if rev else 0) | fl, ci); memfl[i] = fl & 0x6000
-                    if L1.get('flags') and fl & 0x6000 == 0x4000: continue           # f2 and shape: the forward carriageway
-                    f2 += l['f2']
-                    pts = l['pts'][::-1] if rev else l['pts']
-                    poly += pts if not poly else pts[1:]
-                l0 = links[L1['members'][0][0]]
-                sel = simplify(poly, 60.0)[1:-1]
-                pl = b''.join(struct.pack('<hh', *node_xy(M, p)) for p in sel)
-                L = {3: mem, 5: pl}
-                rec = (l0['f0'] & 0xff | (l0['f0'] & 0x300), l1f1[j], min(0xffff, f2), 0x100)
-                if L1.get('kept'):                       # the card's record: its copies outside hold the same values
-                    inf = FR1['keep'][m][L1['kept'][1]]; rec = inf['f']; L = dict(inf['L']); L[3] = mem
-                    if j not in l1par and inf.get('l2'): L[2] = inf['l2']
-                    elif j in l1par and inf.get('l2') and struct.pack('<H', l1par[j]) != inf['l2'][:2]: l2stats['kept level-1 link with another level-2 parent'] += 1
-                if j in l1par: L[2] = struct.pack('<H', l1par[j])
-                l4 = b''.join(struct.pack('<HH', k | 0x400, neighbour_index(M, om)) for om, k in inst1.get(j, [])) + extra4.get(j, b'')
-                if l4: L[4] = l4
-                s5.append((*rec, sum(1 << x for x in L), L))
-            for j, ni in ext:
-                l4 = struct.pack('<HH', l1num[j][1], ni)
-                for om, k in inst1[j]:
-                    if om != m and neighbour_index(M, om) is not None: l4 += struct.pack('<HH', k | 0x400, neighbour_index(M, om))
-                L = {4: l4}
-                if j in l1par: L[2] = struct.pack('<H', l1par[j])     # every instance carries its owner's level-2 parent
-                s5.append((0xe000 | (links[l1links[j]['members'][0][0]]['f0'] & 0x1fff), l1f1[j], 0, 0, sum(1 << x for x in L), L))
-            for k, inf in fr1:
-                L = dict(inf['L'])
-                if inf.get('l2'): L[2] = inf['l2']
-                l4 = remap1_ents(M, inf['ents'])
-                if l4: L[4] = l4
-                s5.append((*inf['f'], sum(1 << x for x in L), L))
-            M['s4'] = recs4; M['s8'] = b''.join(struct.pack('<hh', *p) for p in xy); M['s5'] = s5
-            M['counts'][4] = M['counts'][8] = len(recs4); M['counts'][5] = len(s5)
-            newblocks[m] = M
-        for om, M0 in FR1['outer'].items():
-            M = copy.deepcopy(M0); changed = False
-            for k, l in enumerate(M['s5'], 1):
-                if 4 not in l[5]: continue
-                new4 = remap1_ents(M, fringe.entries(l[5]))
-                if new4 != l[5][4]:
-                    L = dict(l[5])
-                    if new4: L[4] = new4
-                    else: del L[4]
-                    M['s5'][k - 1] = (l[0], l[1], l[2], l[3], sum(1 << x for x in L), L); changed = True
-            if changed: newblocks[om] = M
-        for m in mains:
-            f, P = m; d, H, span = card.file(f); w0 = struct.unpack_from('<H', d, P)[0]
-            try: used = struct.unpack_from('<H', encode(newblocks[m]), 0)[0]
-            except Exception as ex:
-                mm = re.search(r'needs (0x[0-9a-f]+)', str(ex)); used = int(mm.group(1), 16) if mm else 0x14000
-            if used > MAXUSED: fails[m] = used / MAXUSED
-        log(f'round {it}: L1 links {len(l1links)}; main blocks too big:', {m[1]: round(r, 2) for m, r in fails.items()})
-        if not fails: break
-        for m, r in fails.items():
-            cand = sorted((l1rank(i), i) for i in l1set - kx_mem - l2mem if sub[links[i]['blk']] == m and l1rank(i) is not None)
-            k = max(1, int(len(cand) * min(0.4, (1 - 1 / r) * 0.6 + 0.03)))
-            l1set -= {i for _, i in cand[:k]}
-        l1set = (connect_l1(prune(l1set - kx_mem - l2mem - ki_mem), kx_mem | l2mem) | kx_mem | l2mem) - ki_mem; log('level-1 network joined', dict(L1JOIN))
-    else:
-        raise SystemExit('level-1 network does not fit')
-    stats['main blocks'] = len(mains); stats['L1 links'] = len(l1links)
-    newblocks.update(l2blocks); stats.update(l2stats); stats.update({k: v for k, v in L2['stats'].items()})
-    log('level-2 blocks', dict(l2stats))
-    # ---------------- restrictions -> bans at via nodes
-    bans_at = collections.defaultdict(list)
-    for r in osm['restrictions']: bans_at[r['via']].append(r)
-    graph = dict(links={}, pos={}, alias={})
     # pass 1: the external instances of every link (a border link is stored once, in its owner block; the
     # blocks around it get an external instance). On the card every instance lists all the others in list4,
     # and the radio gives all instances of one link the same identity through these lists.
-    # block halos (copies of neighbouring links) are opt-in: with them the radio found worse routes or none (the
-    # card also lists copies as level-1 members, which these do not do yet)
-    halo = {} if not os.environ.get('HALO') else block_halos(links, by_node, per, sub, inset, lambda b, tb: neighbour_index(card.model(*b), tb) is not None
+    # block halos (copies of neighbouring links, as on the card; NOHALO=1 leaves them out), see README "Copies
+    # across block borders".
+    # Planned before the main blocks: a main block whose children hold copies of a level-1 link's members holds
+    # that level-1 link as a copy too (card rule, see the main blocks below).
+    halo = {} if os.environ.get('NOHALO') else block_halos(links, by_node, per, sub, inset, lambda b, tb: neighbour_index(card.model(*b), tb) is not None
                        and neighbour_index(card.model(*tb), b) is not None, stats)
     # diagnosis (bisecting a halo that breaks a route, see README "Copies across block borders"): HALO_ONLY keeps the
     # halos of these blocks, HALO_OWNERS only copies of links owned by these blocks, HALO_LINKS only these link ids
@@ -1232,6 +1062,276 @@ def main():
     G_copies = collections.defaultdict(list)
     for (b, i), kind in inst_kind.items():
         if kind in (4, 6): G_copies[i].append(b)
+    for it in range(40):
+        def l1_arms(n): return [(i, e) for i, e in by_node[n] if i in l1set]
+        why = collections.Counter()
+        def is_l1_node(n, count=False):
+            if n in kx_ends or n in l2ends: return True
+            a = l1_arms(n)
+            if len(a) != 2:
+                if count: why['arms %d' % min(len(a), 4)] += 1
+                return True
+            (i, ei), (j, ej) = a
+            li, lj = links[i], links[j]
+            if sub[li['blk']] != sub[lj['blk']]:
+                if count: why['main border'] += 1
+                return True
+            if li['f0'] & 0xff != lj['f0'] & 0xff:
+                if count: why['class change'] += 1
+                return True
+            oi, oj = li['f1'] & 0x30, lj['f1'] & 0x30
+            if (oi == 0) != (oj == 0):
+                if count: why['oneway change'] += 1
+                return True
+            if oi and oj:   # one-way chain must keep its direction: i arrives, j leaves (or reverse)
+                fwd_i = (oi == 0x10) == (ei == 1); fwd_j = (oj == 0x10) == (ej == 0)
+                if fwd_i != fwd_j:
+                    if count: why['oneway flip'] += 1
+                    return True
+            return False
+        for n in list(by_node):
+            if l1_arms(n): is_l1_node(n, True)
+        log('L1 node reasons', dict(why))
+        l1links = [dict(L) for L in kx_l1 + dual]; done = set(kx_mem) | dual_mem
+        for n in list(by_node):
+            if not is_l1_node(n): continue
+            for i, e in l1_arms(n):
+                if i in done: continue
+                chain = []; cur_n = n; ci, ce = i, e
+                while True:
+                    done.add(ci); chain.append((ci, ce == 1))          # reversed if we enter at its end
+                    l = links[ci]; nxt = l['a'] if ce == 1 else l['b']
+                    if is_l1_node(nxt): end = nxt; break
+                    ci, ce = [x for x in l1_arms(nxt) if x[0] != ci][0]
+                    if ci in done: end = nxt; break
+                l1links.append(dict(members=chain, a=l1alias.get(n, n), b=l1alias.get(end, end), main=sub[links[chain[0][0]]['blk']]))
+        # loops without L1 nodes are left out (rare)
+        l1per = collections.defaultdict(list)
+        for j, L in enumerate(l1links): l1per[L['main']].append(j)
+        l1num = {}
+        for m, js in l1per.items():
+            for k, j in enumerate(js, 1): l1num[j] = (m, k)
+        l1of = {}
+        for j, L in enumerate(l1links):
+            for i, rev in L['members']: l1of[i] = (j, rev)
+        log('level-1 links', len(l1links))
+        # ---------------- main blocks
+        fails = {}; l1f1 = {}
+        for j, L1 in enumerate(l1links):
+            ows = {(links[i]['f1'] & 0x30, rev) for i, rev in L1['members']}; f1 = 0
+            if all(o for o, r in ows) and not L1.get('flags'): f1 |= 0x10 if all((o == 0x10) != r for o, r in ows) else 0x20
+            l1f1[j] = f1 | links[L1['members'][0][0]]['f1'] & 0x4f40
+        l1_by_node = collections.defaultdict(list)
+        for j, L in enumerate(l1links): l1_by_node[L['a']].append((j, 0)); l1_by_node[L['b']].append((j, 1))
+        # pass 1: external instances of level-1 links in the other main blocks
+        # Level-1 instances, as on the card: owner (kind 0), copy (kind 4, both nodes) and external (kind 5, one node);
+        # no kind 6/7 at level 1. Every instance lists, for each detail member, the member's instance in its main
+        # block's children (list 3): owners and copies list owners and copies only, externals list externals only (no
+        # exception in 24,000 members around Tortosa). So a main block whose children hold a detail copy of a member
+        # holds the level-1 link as a copy. Without it the radio does not seed its detail search from those copies
+        # (generated Tortosa trips with halos ended in state 9 -> 6, see README).
+        plan1 = {}; inst1 = collections.defaultdict(list); copy1 = collections.defaultdict(set); ext1_node = {}
+        held1 = collections.defaultdict(set)
+        for j, L1 in enumerate(l1links): held1[j].add(L1['main'])
+        def accept1(j, m):
+            if all(c == m or (neighbour_index(card.model(*m), c) is not None and neighbour_index(card.model(*c), m) is not None) for c in held1[j]):
+                held1[j].add(m); return True
+            return False
+        def fits1(m, j):
+            try:
+                for n in (l1links[j]['a'], l1links[j]['b']): node_xy(card.model(*m), pos[n])
+                return True
+            except ValueError: return False
+        for j, L1 in enumerate(l1links):
+            wm = set()
+            for i, rev in L1['members']:
+                for b in G_copies.get(i, ()):
+                    if sub.get(b) in mains and sub[b] != L1['main']: wm.add(sub[b])
+            for m in sorted(wm):
+                if (m, j) in kx_inst: stats['kept L1 link: original instance used'] += 1; continue
+                if not fits1(m, j): stats['level-1 copy left out: out of the block coordinate range'] += 1; continue
+                if not accept1(j, m): stats['level-1 copy left out: block not a neighbour of all the others'] += 1; continue
+                copy1[m].add(j)
+        for m in mains:
+            M0 = card.model(*m); js = l1per.get(m, []); ownset = set(js); ext = []; extidx = {}
+            for j in sorted(copy1[m]):
+                ext.append((j, neighbour_index(M0, l1links[j]['main']))); extidx[j] = len(js) + len(ext); inst1[j].append((m, extidx[j]))
+            stats['level-1 copies'] += len(copy1[m])
+            for n in dict.fromkeys(n for j in list(js) + sorted(copy1[m]) for n in (l1links[j]['a'], l1links[j]['b'])):
+                for j, e in l1_by_node[n]:
+                    if j in ownset or j in extidx: continue
+                    if (m, j) in kx_inst: stats['kept L1 link: original instance used'] += 1; continue
+                    tm = l1links[j]['main']; ni = neighbour_index(M0, tm)
+                    if ni is None or not accept1(j, m): stats['L1 join to non-neighbour skipped'] += 1; continue
+                    ext.append((j, ni)); extidx[j] = len(js) + len(ext); inst1[j].append((m, extidx[j])); ext1_node[(m, j)] = n
+            plan1[m] = (ext, extidx)
+        def l1rec(j):
+            """f0..f3 of level-1 link j's owner record"""
+            L1 = l1links[j]
+            if L1.get('kept'): return tuple(FR1['keep'][L1['kept'][0]][L1['kept'][1]]['f'])
+            f2 = 0
+            for q, (i, rev) in enumerate(L1['members']):
+                if L1.get('flags') and L1['flags'][q] & 0x6000 == 0x4000: continue
+                f2 += links[i]['f2']
+            l0 = links[L1['members'][0][0]]
+            return (l0['f0'] & 0x3ff, l1f1[j], min(0xffff, f2), 0x100)
+        def l1f2(j):
+            L1 = l1links[j]
+            if L1.get('kept'): return FR1['keep'][L1['kept'][0]][L1['kept'][1]]['f'][2]
+            fl = L1.get('flags') or [0] * len(L1['members'])
+            return min(0xffff, sum(links[i]['f2'] for (i, rev), f in zip(L1['members'], fl) if f != 0x4000))
+        l2stats = collections.Counter()
+        inst1_ext = {j: [(m, k) for m, k in v if j not in copy1[m]] for j, v in inst1.items()}   # level 2 lists externals
+        l2blocks, l1par = level2.build(card, P2, L2['owners'], links, l1links, l1of, l1num, l1f2, inst1_ext, l2stats, simplify)
+        # level-1 fringe: outer main blocks point at original level-1 links of our main blocks. Point them at our
+        # level-1 link that ends nearest to the same place; keep the original level-1 copies/externals that lead out.
+        remap1 = {}; extra4 = collections.defaultdict(bytes); nonown1 = {}; attach1 = {}; retj = {}; memfl = {}
+        for m in mains:
+            M0 = card.model(*m); js = l1per.get(m, []); ends = [(pos[l1links[j][e]], j, e) for j in js for e in ('a', 'b')]
+            ext, extidx = plan1[m]; ks = FR1['keep'].get(m, {})
+            nonown1[m] = [(k, inf) for k, inf in sorted(ks.items()) if inf and inf['kind'] not in (0, 'broken')]
+            for q, (k, inf) in enumerate(nonown1[m], 1):
+                remap1[(m, k)] = len(js) + len(ext) + q
+                for ni_, fl in inf['nodes']:
+                    p_ = fringe.node_pos(M0, ni_)
+                    cand = [(metres(p_, pos[n]), n) for n in dict.fromkeys(l1links[j][e] for j in js for e in ('a', 'b'))]
+                    attach1[(m, k, ni_)] = min(cand)[1] if cand and min(cand)[0] < 300 else ('F1', m, ni_)
+                    if isinstance(attach1[(m, k, ni_)], tuple) and attach1[(m, k, ni_)][0] == 'F1': pos[attach1[(m, k, ni_)]] = p_; stats['L1 fringe instance left unattached'] += 1
+            for k, inf in sorted(ks.items()):
+                if (m, k) in kx_of:                      # kept as it was: same link, same outer instances
+                    j = kx_of[(m, k)]; remap1[(m, k)] = js.index(j) + 1; retj[(m, k)] = j
+                    extra4[j] += b''.join(struct.pack('<HH', t, ni) for t, ni in inf['ents'] if card.key_block(M0['s3'][ni - 1][0][:8]) not in mains)
+                    continue
+                if not inf or inf['kind'] != 0 or not ends: continue
+                pa, pb = fringe.node_pos(M0, inf['a']), fringe.node_pos(M0, inf['b'])
+                d_, j, e = min(min((metres(pa, p_), j, e) for p_, j, e in ends), min((metres(pb, p_), j, e) for p_, j, e in ends))
+                stats['L1 fringe retargeted'] += 1
+                if d_ > 300: stats['L1 fringe retargeted far (>300 m)'] += 1
+                remap1[(m, k)] = js.index(j) + 1; retj[(m, k)] = j
+                extra4[j] += b''.join(struct.pack('<HH', t, ni) for t, ni in inf['ents'] if card.key_block(M0['s3'][ni - 1][0][:8]) not in mains)
+        # kept copies whose original was a level-1 link we retargeted: our link must name them in its list4
+        for m in mains:
+            for k, inf in nonown1[m]:
+                for t, ni in inf['ents']:
+                    tb = card.key_block(card.model(*m)['s3'][ni - 1][0][:8]) if 1 <= ni <= len(card.model(*m)['s3']) else None
+                    if tb in mains and not t & 0x400 and (tb, t & 0x3ff) in retj:
+                        bi = neighbour_index(card.model(*tb), m)
+                        if bi is not None: extra4[retj[(tb, t & 0x3ff)]] += struct.pack('<HH', remap1[(m, k)] | 0x400, bi)
+                        else: stats['L1 kept copy without back neighbour'] += 1
+        def remap1_ents(M, ents):
+            out = b''
+            for t, ni in ents:
+                tb = card.key_block(M['s3'][ni - 1][0][:8]) if 1 <= ni <= len(M.get('s3', [])) else None
+                if tb in mains:
+                    nt = remap1.get((tb, t & 0x3ff))
+                    if nt is None: stats['L1 fringe entry dropped'] += 1; continue
+                    t = (t & 0xfc00) | nt
+                out += struct.pack('<HH', t, ni)
+            return out
+        for m in mains:
+            M = copy.deepcopy(card.model(*m)); js = l1per.get(m, [])
+            kids = [card.key_block(hd[:8]) for hd, tl, pay in M['s2']]
+            own = {j: k for k, j in enumerate(js, 1)}
+            ext, extidx = plan1[m]; fr1 = nonown1[m]
+            nodes_here = list(dict.fromkeys([n for j in list(js) + sorted(copy1[m]) for n in (l1links[j]['a'], l1links[j]['b'])] + [attach1[(m, k, q)] for k, inf in fr1 for q, fl in inf['nodes']]))
+            xy = [node_xy(M, pos[n]) for n in nodes_here]
+            recs4 = []
+            for n in nodes_here:
+                arms = []
+                for j, e in l1_by_node[n]:
+                    if j in own: arms.append((own[j] | (0x8000 if e else 0), j, e))
+                    elif j in copy1[m]: arms.append((extidx[j] | 0x800 | (0x8000 if e else 0), j, e))
+                    elif j in extidx and ext1_node.get((m, j)) == n: arms.append((extidx[j] | 0xc00 | (0x8000 if e else 0), j, e))
+                heads = []
+                for r, j, e in arms:
+                    i, rev = l1links[j]['members'][0 if e == 0 else -1]; p = links[i]['pts']
+                    if e == 0: heads.append(heading(p[0], p[1]) if not rev else heading(p[-1], p[-2]))
+                    else: heads.append(heading(p[-1], p[-2]) if not rev else heading(p[0], p[1]))
+                for k, inf in fr1:
+                    for q, fl in inf['nodes']:
+                        if attach1[(m, k, q)] == n:
+                            arms.append((remap1[(m, k)] | fl, None, None)); heads.append(0.0)
+                extras = [(0x0f, turn_matrix(heads))] if len(arms) >= 1 else []
+                recs4.append((0, 0, 3, [extras], [a[0] for a in arms]))
+            s5 = []
+            for j in js:
+                L1 = l1links[j]; mem = b''; f2 = 0; poly = []
+                for q, (i, rev) in enumerate(L1['members']):
+                    l = links[i]; k = num[i][1]; ci = kids.index(l['blk']) + 1
+                    ow = l['f1'] & 0x30; fl = 0
+                    if ow: fl = 0x2000 if (ow == 0x10) != rev else 0x4000
+                    if L1.get('flags'): fl = L1['flags'][q]                       # both carriageways in one link
+                    if (l.get('raw') or {}).get('kind') in (4, 6): fl |= 0x400     # member flags follow the target, as in list 4
+                    mem += struct.pack('<HH', k | (0x8000 if rev else 0) | fl, ci); memfl[i] = fl & 0x6000
+                    if L1.get('flags') and fl & 0x6000 == 0x4000: continue           # f2 and shape: the forward carriageway
+                    f2 += l['f2']
+                    pts = l['pts'][::-1] if rev else l['pts']
+                    poly += pts if not poly else pts[1:]
+                l0 = links[L1['members'][0][0]]
+                sel = simplify(poly, 60.0)[1:-1]
+                pl = b''.join(struct.pack('<hh', *node_xy(M, p)) for p in sel)
+                L = {3: mem, 5: pl}
+                rec = (l0['f0'] & 0xff | (l0['f0'] & 0x300), l1f1[j], min(0xffff, f2), 0x100)
+                if L1.get('kept'):                       # the card's record: its copies outside hold the same values
+                    inf = FR1['keep'][m][L1['kept'][1]]; rec = inf['f']; L = dict(inf['L']); L[3] = mem
+                    if j not in l1par and inf.get('l2'): L[2] = inf['l2']
+                    elif j in l1par and inf.get('l2') and struct.pack('<H', l1par[j]) != inf['l2'][:2]: l2stats['kept level-1 link with another level-2 parent'] += 1
+                if j in l1par: L[2] = struct.pack('<H', l1par[j])
+                l4 = b''.join(struct.pack('<HH', k | 0x400, neighbour_index(M, om)) for om, k in inst1.get(j, [])) + extra4.get(j, b'')
+                if l4: L[4] = l4
+                s5.append((*rec, sum(1 << x for x in L), L))
+            for j, ni in ext:
+                l4 = struct.pack('<HH', l1num[j][1], ni)
+                for om, k in inst1[j]:
+                    if om != m and neighbour_index(M, om) is not None: l4 += struct.pack('<HH', k | 0x400, neighbour_index(M, om))
+                L = {4: l4}
+                if j in l1par: L[2] = struct.pack('<H', l1par[j])     # every instance carries its owner's level-2 parent
+                if j in copy1[m]:                                      # copy: the owner's record, kind 4 (list 3 below)
+                    r0 = l1rec(j); s5.append((0x8000 | (r0[0] & 0x1fff), r0[1], r0[2], 0x100, sum(1 << x for x in L), L))
+                else:                                                  # external: kind 5 (the card has no kind 7 at level 1)
+                    s5.append((0xa000 | (links[l1links[j]['members'][0][0]]['f0'] & 0x1fff), l1f1[j], 0, 0, sum(1 << x for x in L), L))
+            for k, inf in fr1:
+                L = dict(inf['L'])
+                if inf.get('l2'): L[2] = inf['l2']
+                l4 = remap1_ents(M, inf['ents'])
+                if l4: L[4] = l4
+                s5.append((*inf['f'], sum(1 << x for x in L), L))
+            M['s4'] = recs4; M['s8'] = b''.join(struct.pack('<hh', *p) for p in xy); M['s5'] = s5
+            M['counts'][4] = M['counts'][8] = len(recs4); M['counts'][5] = len(s5)
+            newblocks[m] = M
+        for om, M0 in FR1['outer'].items():
+            M = copy.deepcopy(M0); changed = False
+            for k, l in enumerate(M['s5'], 1):
+                if 4 not in l[5]: continue
+                new4 = remap1_ents(M, fringe.entries(l[5]))
+                if new4 != l[5][4]:
+                    L = dict(l[5])
+                    if new4: L[4] = new4
+                    else: del L[4]
+                    M['s5'][k - 1] = (l[0], l[1], l[2], l[3], sum(1 << x for x in L), L); changed = True
+            if changed: newblocks[om] = M
+        for m in mains:
+            f, P = m; d, H, span = card.file(f); w0 = struct.unpack_from('<H', d, P)[0]
+            try: used = struct.unpack_from('<H', encode(newblocks[m]), 0)[0]
+            except Exception as ex:
+                mm = re.search(r'needs (0x[0-9a-f]+)', str(ex)); used = int(mm.group(1), 16) if mm else 0x14000
+            if used > MAXUSED: fails[m] = used / MAXUSED
+        log(f'round {it}: L1 links {len(l1links)}; main blocks too big:', {m[1]: round(r, 2) for m, r in fails.items()})
+        if not fails: break
+        for m, r in fails.items():
+            cand = sorted((l1rank(i), i) for i in l1set - kx_mem - l2mem if sub[links[i]['blk']] == m and l1rank(i) is not None)
+            k = max(1, int(len(cand) * min(0.4, (1 - 1 / r) * 0.6 + 0.03)))
+            l1set -= {i for _, i in cand[:k]}
+        l1set = (connect_l1(prune(l1set - kx_mem - l2mem - ki_mem), kx_mem | l2mem) | kx_mem | l2mem) - ki_mem; log('level-1 network joined', dict(L1JOIN))
+    else:
+        raise SystemExit('level-1 network does not fit')
+    stats['main blocks'] = len(mains); stats['L1 links'] = len(l1links)
+    newblocks.update(l2blocks); stats.update(l2stats); stats.update({k: v for k, v in L2['stats'].items()})
+    log('level-2 blocks', dict(l2stats))
+    # ---------------- restrictions -> bans at via nodes
+    bans_at = collections.defaultdict(list)
+    for r in osm['restrictions']: bans_at[r['via']].append(r)
+    graph = dict(links={}, pos={}, alias={})
     # new numbers of the kept original links (own ones are numbered with the block's links, the others follow the externals)
     nonown = {rb: [(k, inf) for k, inf in sorted(ks.items()) if inf and inf['kind'] not in (0, 'broken') and (rb, k) not in kept_keys]
               for rb, ks in FR['keep'].items()}
@@ -1292,6 +1392,7 @@ def main():
         if l1num[j][0] == m: return struct.pack('<H', l1num[j][1] | lo)
         for q, (jj, ni) in enumerate(plan1[m][0], len(l1per.get(m, [])) + 1):
             if jj == j:
+                if j in copy1[m]: stats['list-2 parent through a level-1 copy'] += 1; return struct.pack('<H', q | 0x400 | lo)
                 stats['list-2 parent through a level-1 external'] += 1
                 return struct.pack('<H', q | 0x400 | (0x800 if j in l1par else 0x1000) | lo)
         stats['list-2 parent without an instance in the own main block (dropped)'] += 1
@@ -1315,7 +1416,7 @@ def main():
         here = [pos[('F', b, q)] for q, fl in inf_nodes] if inf_nodes else []
         if j is None or not here or min(metres(p, q) for p in here for q in l1pts(j)) > 60:
             stats['kept list-2 parent dropped (no level-1 link of ours passes there)'] += 1; return None
-        kf = 0 if nk <= nown else 0x400 | (0x800 if j in l1par else 0x1000)
+        kf = 0 if nk <= nown else 0x400 if j in copy1[m] else 0x400 | (0x800 if j in l1par else 0x1000)
         stats['kept list-2 parent renumbered'] += 1
         return struct.pack('<H', (v & 0xe000) | kf | nk) + l2[2:]
     ban_pairs = collections.defaultdict(set)
@@ -1438,10 +1539,10 @@ def main():
         M = newblocks[m]; kids = [card.key_block(hd[:8]) for hd, tl, pay in M['s2']]; kidset = set(kids)
         ext1, extidx1 = plan1[m]; first = len(l1per.get(m, []))
         for q, (j, ni) in enumerate(ext1, 1):
-            L1 = l1links[j]; mem = b''
+            L1 = l1links[j]; mem = b''; want = (4, 6) if j in copy1[m] else (5, 7)   # copies list copies, externals externals
             for r, (i, rev) in enumerate(L1['members']):
-                here = [(b, k) for b, k in inst.get(i, []) if b in kidset]
-                if links[i]['blk'] in kidset: here = [(links[i]['blk'], num[i][1])]
+                here = [(b, k) for b, k in inst.get(i, []) if b in kidset and inst_kind[(b, i)] in want]
+                if links[i]['blk'] in kidset: here = [(links[i]['blk'], num[i][1])] if j in copy1[m] else []
                 if not here: continue
                 b, k = here[0]
                 kind = 0 if b == links[i]['blk'] else inst_kind[(b, i)]
@@ -1452,8 +1553,9 @@ def main():
                 mem += struct.pack('<HH', k | (0x8000 if rev else 0) | fl, kids.index(b) + 1)
             if not mem: continue
             x = first + q - 1; l = M['s5'][x]; L = dict(l[5]); L[3] = mem
-            M['s5'][x] = (*l[:4], sum(1 << y for y in L), L); stats['level-1 externals with members'] += 1
-            stats['level-1 external members'] += len(mem) // 4
+            M['s5'][x] = (*l[:4], sum(1 << y for y in L), L)
+            stats['level-1 %s with members' % ('copies' if j in copy1[m] else 'externals')] += 1
+            stats['level-1 %s members' % ('copy' if j in copy1[m] else 'external')] += len(mem) // 4
     # list 2 from list 3. On the card a detail link listed as member of a level-1 link (any instance: owner, copy or
     # external, in the detail block's own main block) carries list 2 = that instance's number, the flags of its kind
     # as in list 4, and the member entry's bits 13-15; no link is a member twice, and every own link with list 2 is

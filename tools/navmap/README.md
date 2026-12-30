@@ -38,7 +38,7 @@ python3 gen_route_test.py out/rnw_v7 21 2  # 21 random trips: emulated radio vs 
 python3 gen_route_test.py out/rnw_v7 --report   # compare the stored trips again, without the emulator
 CASES=11975:31931 python3 gen_route_test.py out/rnw_v7 1 2   # given trips (generated link ids) instead of random ones
 python3 gen_long_test.py out/rnw_v7       # 6 long trips from navpaths.ORIGIN, original map and generated set
-HALO=1 python3 gen_region.py ...          # with block halos (experimental, see Status)
+NOHALO=1 python3 gen_region.py ...        # without block halos (diagnosis)
 python3 ../rcalc/route_probe.py out/rnw_v7 LON,LAT_LON,LAT --labels   # why a route list fails
 ```
 
@@ -52,11 +52,13 @@ minutes and about 1.5 GB of memory; `gen_route_test.py` runs as many processes a
   firmware converter output matches the decoder on 380 blocks.
 - Emulator: the radio's route process runs to the finished route. On 39 trips with the original map, the
   hierarchy router gives the radio's route on 38; the last one is an exact cost tie.
-- Generator: Tortosa (5 sub-tiles, 98 blocks) is generated from OSM. All blocks pass the firmware
-  converter. On 21 random trips (seed 2, drawn on the current generated graph) the emulated radio finishes
-  20, and all 20 are link for link the reference router's route, with the same length to the unit (f2 units,
-  destination link half) and the same time to the second. The 21st (no route, 9 → 6) has no route in the
-  reference router either.
+- Generator: Tortosa (5 sub-tiles, 98 blocks) is generated from OSM, with block halos (copies across block
+  borders, as on the card). All blocks pass the firmware converter. On 21 random trips (seed 2, drawn on the
+  current generated graph) the emulated radio finishes all 21; 20 are link for link the reference router's
+  route, with the same length to the unit (f2 units, destination link half). Open: on 3 of them the radio's
+  time is 3–9 s lower than the reference's on the same path, and on one the radio takes 758 s where the
+  reference finds 663 s. The river crossing in Tortosa now goes over the town bridge as on the card (1054 s;
+  without halos 3780 s by Xerta).
   The reference router uses the radio's time model (see `procnav_emu_README.md`, "Route time").
   - The reference router follows two rules of the radio: detail links only in the blocks the radio loaded
     (read from the emulator, as `route/hier.py` does for the original map), and no link used twice in a route
@@ -68,8 +70,8 @@ minutes and about 1.5 GB of memory; `gen_route_test.py` runs as many processes a
     their keys in sections 1/2/3, in other tiles and in `map/*.tci`.
   - Long trips out of the regenerated area (`gen/gen_long_test.py`: default origin to 6 town centres around
     it) all finish (states up to (9,9)) and none jumps (no route element far from the previous one).
-    - The radio's routes on the generated set: Ulldecona 2739 s, Móra d'Ebre 3333 s, El Perelló 3191 s,
-      Sant Carles 2456 s, L'Ametlla de Mar 2708 s, Amposta 1656 s.
+    - The radio's routes on the generated set: Ulldecona 2700 s, Móra d'Ebre 3332 s, El Perelló 3025 s,
+      Sant Carles 2433 s, L'Ametlla de Mar 2721 s, Amposta 1851 s (1656 s without halos: open).
     - On the original map: 2159, 1986 (that route ends about 10 km short of the town hall), 2093, 2089, 3082
       and 1619 s.
     - What made them finish:
@@ -101,12 +103,9 @@ minutes and about 1.5 GB of memory; `gen_route_test.py` runs as many processes a
   - **Copies across block borders.** On the card, a link near the border between detail blocks is stored as
     owner in one block and as a full copy, with both nodes, in the neighbouring blocks. For example, a link at
     the Tortosa bridge (`nav29317` page 1900544, link 32) has copies in three other blocks. The radio uses
-    detail roads only in the blocks it selects, so these copies let it cross a block it did not load. The
-    generator puts each link in one block and gives the neighbours only externals (one node), which cannot be
-    crossed. Seen on a short trip across the Ebro in Tortosa:
-    - original map: 916 s, through Tortosa;
-    - generated set: 3718 s, by the bridge at Xerta, because the bridge links are in a block the radio did not
-      load.
+    detail roads only in the blocks it selects, so these copies let it cross a block it did not load. Without
+    them a short trip across the Ebro in Tortosa took 3718 s by the bridge at Xerta (original map 916 s through
+    Tortosa); with the generator's halos it takes the town bridge (1054 s on the generated roads).
     What is known about the card's copies (3 files around Tortosa):
     - kinds: 6 = copy touching own nodes, 7 = external at an own node, 4 = copy beyond (halo), 5 = external at
       a halo node; in this order after the own links;
@@ -116,35 +115,32 @@ minutes and about 1.5 GB of memory; `gen_route_test.py` runs as many processes a
       externals so: "externals with two nodes" 80 → 6, duplicate instances 18 → 10);
     - level-1 links list copies and externals as members too (6,422 of 26,815 members).
 
-    The card's rule is not found. Shortest routes between a block's border nodes up to about 120 s, plus the
-    shortest paths that join the pieces of its own network, give a halo of the card's size (precision and
-    recall about 0.75). `gen_region.py` writes such halos with `HALO=1`; they are off by default. They pass
-    the converter and all group and level-1 checks, but the radio gets worse: on the 21 short trips 18
-    identical and 2 slower routes (20/20 without), and on both Tortosa river-crossing trips no route at all
-    (9 → 6).
+    The card's compiler rule is not known (it is not in the firmware). `block_halos` takes, for every block,
+    the links of mutual neighbour blocks on shortest routes between two of its border nodes (up to 120 s),
+    ranked by the time they save against the same trip inside the block alone (no trip inside = first), plus
+    the paths that join the pieces of its own network; at most 25 % of the block's own links. This gives about
+    the card's amount. Ranking by the trip's own time instead left the only bridge across the Ebro in Tortosa
+    out of a dense block's halo.
 
-    **Where the halo work stands (next steps below).**
-    - State 6 after state 9 is not "no route". State 9 builds the route list by walking from each start entry
-      along the search labels (walk `0x2a36f8`, called from `0x2a50dc`; label = cost to the destination and
-      the next link). With halos the start link has no label (cost −1, next −1): the search declared the trip
-      connected without reaching it. The walk reports `0x22400150` (`0x2a4170`) and the state machine goes
-      to 6 at `0x325e7c`. `rcalc/route_probe.py` shows this for any trip.
-    - Bisected (diagnosis switches `HALO_ONLY`, `HALO_OWNERS`, `HALO_LINKS` of `gen_region.py`) on the
-      river-crossing trip from the track at the north of Tortosa: halos in one block, nav29367 page 1146880,
-      are enough; there, only the copies of links owned by nav29317 page 1327104, a block the radio did not
-      load; down to a chain of three copies (a primary_link at a junction on the main road about 16 km north,
-      OSM links 11168 → 11192 → 11226 of that run). One copy alone does not break it, the chain does.
-    - Not the cause (each tried alone on that case, still 9 → 6): list 2 on the copies, the copies' kind
-      (4 or 6), the frontier externals (kind 5), the card's U-turn bans (`0x77` `02 09` at 2-arm nodes, and
-      at all nodes), level-1 members, missing node arms, the loaded block sets (state 5 gives the same sets
-      with and without halos: start and destination detail sets are the same 8 blocks here).
-    - The card does let the radio cross on copies whose owner block it did not load (original map: 916 s
-      across the Tortosa bridge, block 1900544 not loaded). So the generated copies still differ from the
-      card's in something the search uses.
-    - Next: find how state 8 (`0x2f0254`, search loop `0x2f8108`, 5 calls on this trip) joins the searches
-      from the start and from the destination, and why the join can happen on that chain without labelling
-      the start link. Then compare with the 2011 card (raw image in the data folder, `sd/`) for the same
-      situation.
+    **What made halos work** (found by tracing the radio, `rcalc/route_probe.py`):
+    - State 9 builds the route list by walking from the start along the search labels (walk `0x2a36f8`;
+      label = cost to the destination and next link). If the start link has no label, the walk reports
+      `0x22400150` and state 9 ends in 6.
+    - The last detail search (5th call of `0x2f8108` on these trips) starts from seeds: the destination link
+      and the detail links that come down from the level-1 route, read from the level-1 links' member lists
+      (list 3). Its item list (`sp+0xc80`) shows the seeds; with a missing seed the search ended before the
+      start's cluster.
+    - The seed was missing because a level-1 **external** listed detail **copies** as members. On the card
+      (24,000 members, no exception) owners and copies (kind 0/4) list owners and copies only, externals
+      (kind 5) list externals only, and there is no kind 6/7 at level 1. So a main block whose children hold
+      a copy of a member holds the level-1 link as a copy (kind 4, both nodes, the owner's record, list 3/4,
+      list 2 = level-2 parent, no shape). `gen_region.py` now does this, and writes level-1 externals as
+      kind 5.
+    - Blocks that share a node must be neighbours (section 3), or neither can hold the other's link at that
+      node: the node is a dead end and the search can be shut in (a trip with no route). The generator moves
+      such a link to a block that is a neighbour of all the blocks at its ends (57 moved, 15 nodes left on the
+      Tortosa set).
+    - `NOHALO=1` leaves the halos out; `HALO_ONLY`, `HALO_OWNERS`, `HALO_LINKS` keep part of them (bisecting).
   - The reference router has no level 1: on one of the 21 short trips the radio now crosses an unloaded
     block on a kept level-1 link (802 s) and the reference router, limited to loaded blocks, takes 835 s.
   - Not done yet: names and address search (LID), display map, guidance sections 6/7/9, POIs.
