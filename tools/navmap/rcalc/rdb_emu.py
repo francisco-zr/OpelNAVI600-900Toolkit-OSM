@@ -46,6 +46,8 @@ class Tiles:
         nxt = page + 0x1000
         while nxt < len(d) and not (struct.unpack_from('<H', d, nxt + 6)[0] == 0xb800 and struct.unpack_from('<H', d, nxt + 0x12)[0] == 0x1a):
             nxt += 0x1000
+        # no further than the block's own pages: a generated file can have empty pages after a block (relink.py)
+        nxt = min(nxt, page + (-(-(sid & 0xffff) // 0x1000)) * 0x1000)
         return f, page, d[page:nxt]
 
 

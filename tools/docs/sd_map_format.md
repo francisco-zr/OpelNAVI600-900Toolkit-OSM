@@ -268,8 +268,20 @@ Sections identified so far (bit of the section mask):
       for example a private or pedestrian access road.
     - The bit set does not repeat one-way rules: only 36 of 1,443 exits against a one-way link are set.
     - About 12 % of the other turns are set, and 57 % of U-turns.
-  - Type `0x01`: arms × arms u16 values, often with bit 15 set (meaning open). Types `0x31` and
-    `0x32` are open.
+  - Type `0x01`, **turn codes** (guidance): `u16 n`, then n × n u16 cells, in-arm major. With bit 15
+    set, a cell indexes the global manoeuvre table (97 words, the same in every converted block,
+    converter pair 6); without it, the block's own table built from section 6 (pair 5). `0x181ce8`
+    returns the word list behind a cell (words continue while bit 31 is set).
+    - The radio needs these codes, or complex junctions (section 7 / type `0x21`), to finish a route:
+      in state 9, `0x2a70f4` marks "destination reached" (bit 3 at +0x48) only after a word with bit 13
+      set. Without either, long routes end `9 → 7` with the same cost. Removing them from the
+      original blocks reproduces this; replacing them with predicted codes restores `9 → 9`.
+    - On the card a node has a `0x01` record only together with a `0x0f` matrix (about 70 % of those
+      nodes); a node with records but without `0x0f` makes state 8 fail with `0x2280001e`. Main-road
+      blocks have no `0x01` records.
+    - `gen/turncodes.py` predicts the cells from the card's own blocks (turn sector, arm count, class
+      and urban flag of both links): 66 % exact, 72 % same direction code and bit 13.
+  - Types `0x31` and `0x32` are open.
   - Type `0x21` (917 node copies in the test area): `u16 arm index, u16 n`, with n counted from 1 into
     section 7 of the block (see below). At a node on a block border, each copy points to its own
     block's section 7 entry.
@@ -289,10 +301,43 @@ Sections identified so far (bit of the section mask):
   - on a divided road, the members come in pairs with consecutive numbers: bit 13 = carriageway used when
     the main-road link is travelled forward, bit 14 = carriageway used backward. Members with neither bit
     serve both directions;
+  - a member can be a copy (kind 4/6) in the child block of a detail link owned by a block of another
+    main-road block's area (a road along the area border);
   - field `f2` of a main-road link = sum of its members' lengths, in 2.39 m units (checked: 67, 155, 404,
     2557 and 691 m on 5 links);
   - between two consecutive main-road links of a route there can be short detail links that belong to
     neither member list. The radio counts them inside the main-road link that precedes them.
+- **List 2 of detail links = level-1 parent, the inverse of list 3.** Checked on the whole card area around
+  Tortosa (1874 blocks, `check_groups.py`): 120,917 member references agree; 56 differ only in the
+  carriageway bits of a both-carriageway pair; there are no exceptions.
+  - List 2 is the number of a level-1 link in the detail block's **own** main-road block, not in the owner's.
+    That level-1 link may be an owner, a copy or an external, and its list 3 lists the detail link as a member.
+  - Flags: those of the level-1 instance's kind, as in list 4 (owner 0, copy `0x400`, external `0x400 | 0x800`
+    or `0x1000`). After them come the member entry's bit 15 (direction) and bits 13/14 (carriageway).
+  - Level-1 copies and externals have a list 3 of their own. Their members are links of the children of the
+    block that holds them: there, a road of a neighbouring level-1 link's area is a detail owner (or copy)
+    whose level-1 parent is a copy.
+  - Each instance of a level-1 link lists, for each of its detail links, **that detail link's instance in the
+    children of its own main block**: the owner when the owner block is a child, else a copy or an external
+    there. Around Tortosa: 26,815 members, about 21,000 owners in a child of the same main, 5,400 copies or
+    externals whose owner is in another main's area (never a copy whose owner is a child of the same main).
+    Owners (kind 0) and level-1 copies (kind 4) list owners and detail copies; level-1 externals (kind 5)
+    list detail externals (kinds 5/7).
+  - So a detail link can be a member of several level-1 instances, one per main block (4,665 of about 22,000
+    physical detail links are listed twice), but no detail instance is a member twice, and every own link
+    (kind 0) with list 2 is a member.
+  - Copies and externals that are not members carry list 2 = the instance, in their own main-road block, of
+    their owner's level-1 parent.
+  - **A wrong list 2 makes the radio jump.** In the emulator, the route changes level where a detail link's
+    list 2 points. The code path (which function reads list 2) has not been traced yet.
+    - Generated data that kept card links with their card list 2, while the level-1 links of the main block
+      had been renumbered, made the Ulldecona trip climb at the Amposta junction into what was now a link
+      at La Sénia. The route jumped 20 km, cost 4811 s instead of about 2200 s, and had an "L1-Resolution Sim"
+      of 48 km.
+    - The Móra d'Ebre trip jumped 35 km the other way, giving a route that was too short.
+    - `gen_region.py` now derives list 2 from list 3 for every member. It keeps the detail members of kept
+      level-1 copies/externals out of the new level-1 network, and renumbers kept list 2 values and the list 3
+      of kept level-1 instances.
 - **Level 1 in a route (radio route list).** A level change is an element with `+4 = 0`: going up, its
   point is (0, 0); coming down, its point is the transition node. Main-road elements report remaining
   distance and time shifted by one element. Over a whole main-road stretch, the radio's time equals the
@@ -476,6 +521,17 @@ Checked on all 380 blocks of `nav29317`, `nav29367` and `nav29090` with
   key**, and the key is cited by the neighbour (section 3), parent (section 1) and child (section 2) entries
   of other blocks, by other tiles' files, and by the display map's `map/*.tci` files. Neither the address data
   nor the signed files cite it.
+- **Where keys are cited** (whole 2020 card, every file searched): the sub-tile table of each tile file (main
+  blocks), the section 1/2/3 entries of blocks in any tile file (a level-2 block of `nav00001.dat` is cited by
+  about 20 tile files), and the `.tci` files of the display map, which hold plain lists of 8-byte keys (e.g.
+  `N5E1109.tci` cites one detail block 16 times). 345,180 citations, all at 4-byte aligned file offsets (one
+  unaligned match, in a far tile, is a coincidence). No file records a tile file's size or tile id besides the
+  tile file itself (`nav_root.dat` does not); the tile header's u32 at `0x04` is the file size.
+- So a block can take any size up to `0xffff` (the card's largest is `0xe39c`, 99.9 % are below `0xbbc8`): keep
+  it in its pages when it fits, else append it to its file (new page), zero its old pages, set the file size,
+  and rewrite every aligned citation of its old key (`gen/relink.py`). The firmware converter accepts such
+  blocks and the emulator routes over them; the loader must then read a block no further than its used size
+  rounded to pages, not up to the next block.
 - The 20-byte value of each sub-tile (file header table, header words of its main block, section 3 payload of
   neighbouring main blocks) is an identifier: it is no hash of the blocks, it appears in no other file, and
   changing it, even in one place only, does not change the emulated route search.
@@ -545,6 +601,15 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
     one block never share a slot. `tools/navmap/gen/gen_region.py` therefore ends with a closure pass that
     rebuilds every group, fixes the flags and detaches duplicates. `tools/navmap/gen/check_groups.py`
     checks a set of files offline.
+- **An external has one local node, a copy two.** On the card every owner and copy (kinds 0, 4, 6) is named
+  by exactly two node arms of its block and every external (kinds 5, 7) by exactly one (no exception in about
+  790,000 links). A link of another block whose two ends both lie in a block is stored there as a copy, not as
+  an external. All members of an instance group have the owner's class byte (5 exceptions in about 150,000
+  groups) and a copy has the owner's length and one-way bits. `check_groups.py` checks all of this.
+- **Every copy and external must name its owner.** When a route passes a copy or external, `0x183a14`
+  looks in its list 4 for the entry naming the owner (none of the bits `0x1c00`) to get the owner's block key.
+  Without one it reports `0x21800402` and state 9 ends in state 11. Seen on long emulated trips over
+  generated data, on the copies left without a group (`check_groups.py`: "not named by any own link").
 - **Externals of one link at opposite ends must not list each other.** An external's converted record holds
   only its local node: at `+0x10` when the node arm has bit 15 set, at `+0x12` when it is clear (the other field
   is 0). The search loop (`0x2f8108`) expands a node arm by taking the instance that holds the link's slot and

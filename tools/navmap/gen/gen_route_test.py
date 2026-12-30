@@ -7,7 +7,7 @@ Both sides use the length the radio sees: f2 × LEN_UNIT (2.39 m units). Route l
 summary: the start link whole and the destination link half.
 """
 import math, os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..')); import navpaths  # noqa
-import sys, os, json, math, pickle, random, heapq, collections, struct
+import sys, os, re, json, math, pickle, random, heapq, collections, struct
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen_region import heading, metres, LEN_UNIT
 GEN = sys.argv[1]
@@ -29,6 +29,7 @@ def uturn(l):
 
 
 BANS = {n: set(v) for n, v in G.get('bans', {}).items()}   # node -> {(link in, end, link out, end)} written as 0x77
+COPIES = {i: set(map(tuple, v)) for i, v in G.get('copies', {}).items()}   # link -> blocks holding a copy (halo)
 if 'bans' not in G: print('note: gen.pkl without turn bans (generated before they were stored); routing ignores them')
 by_node = collections.defaultdict(list)
 for l in links: by_node[l['a']].append((l['id'], 0)); by_node[l['b']].append((l['id'], 1))
@@ -112,7 +113,7 @@ def route(i0, it, d0=None, blocks=None):
             fw2 = e == 0
             if not can(links[j], fw2): continue
             if (i, e_in, j, e) in BANS.get(n, ()): continue
-            if blocks is not None and links[j]['blk'] not in blocks: continue
+            if blocks is not None and links[j]['blk'] not in blocks and not any(c in blocks for c in COPIES.get(j, ())): continue
             if j != i and in_chain((i, fw), j, prev): continue
             heapq.heappush(pq, (c + turn_cost(n, i, e_in, j, e) + link_cost(j), j, fw2, (i, fw)))
     return None, None
@@ -148,7 +149,7 @@ def radio(case):
         rr = run(dict(a=mid(la), b=mid(lb), k0=ka, kt=kb), overrides=over, graph=G['graph'], setup=setup)
         blocks = sorted([f, p] for f, p, slot, n in box['pr'].r.loaded.values())
         return dict(states=rr['states'], links=rr['links'], summary=rr.get('summary'), elems=[e.hex() for e in rr.get('elems', [])],
-                    blocks=blocks)
+                    blocks=blocks, codes=sorted(set(re.findall(r'0x2[0-9a-f]{7}', rr.get('text', '')))))
     except Exception as e:
         return dict(error=repr(e)[:300])
 
@@ -182,7 +183,9 @@ def compare(case, r):
     """one stored trip -> report row"""
     from route_list import route_chain
     a, b = case
-    blocks = {tuple(x) for x in r['blocks']} if r.get('blocks') else None   # older runs did not store them
+    # the radio reports the pages it loaded; blocks the generator moved (relink.py) are known by their card page here
+    unmove = {(f, p2): (f, p1) for (f, p1), p2 in G.get('moves', {}).items()}
+    blocks = ({tuple(x) for x in r['blocks']} | {unmove[tuple(x)] for x in r['blocks'] if tuple(x) in unmove}) if r.get('blocks') else None   # older runs did not store them
     c, path = route(a, b, blocks=blocks)
     mine = [(i, fw) for i, fw in path] if path else []
     fc, fpath = route(a, b) if blocks else (c, path)                       # flat: every block
@@ -204,16 +207,19 @@ def compare(case, r):
                 radio_n=len(rl), radio_units=radio_units, radio_time=radio_res,
                 radio_path_units=path_units(rpath) if rpath else None, radio_path_time=radio_path_time, tie=tie,
                 mine_n=len(mine), mine_units=path_units(path), mine_time=c,
-                mine=mine, radio_links=rl, error=r.get('error'), on_blocks=blocks is not None,
+                mine=mine, radio_links=rl, error=r.get('error'), on_blocks=blocks is not None, codes=r.get('codes'),
                 flat_time=fc, flat_same=fpath == path)
 
 
 def fmt(x):
     if x['error']: return f"{x['a']}->{x['b']}: ERROR {x['error']}"
     if not x['good']:
-        return f"{x['a']}->{x['b']}: radio no route (states {[s[:2] for s in x['states']]}); mine " + \
+        return f"{x['a']}->{x['b']}: radio no route (states {[s[:2] for s in x['states']]}{', codes ' + ' '.join(x['codes']) if x.get('codes') else ''}); mine " + \
                ('no route' if x['mine_time'] is None else f"{x['mine_n']} links {x['mine_time']:.0f} s")
     m = lambda u: f'{u * LEN_UNIT:.0f} m' if u is not None else '-'
+    if x['mine_time'] is None:
+        return (f"{x['a']}->{x['b']}: radio {x['radio_n']} links {x['radio_time']} s {x['radio_units']} u; mine no route"
+                + ('' if not x['on_blocks'] else ' on the blocks the radio loaded, ' + ('none flat either' if x['flat_time'] is None else f"flat {x['flat_time']:.1f} s")))
     dl = f"{x['radio_units'] - x['mine_units']:+.1f} u" if x['mine_units'] is not None and x['radio_units'] is not None else ''
     s = (f"{x['a']}->{x['b']}: {'SAME' if x['same'] else 'TIE' if x['tie'] else 'DIFF'} | radio {x['radio_n']} links {x['radio_time']} s "
          f"{x['radio_units']} u ({m(x['radio_units'])}) | mine {x['mine_n']} links "
@@ -255,6 +261,8 @@ if __name__ == '__main__':
     import multiprocessing as mp
     n = int(sys.argv[2]); rng = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 1)
     cases = pick(rng, n)
+    if os.environ.get('CASES'):                 # given trips instead: "a:b,a:b" by link id
+        cases = [tuple(map(int, c.split(':'))) for c in os.environ['CASES'].split(',')]; n = len(cases)
     procs = min(navpaths.emu_procs(), n)
     print(f'{n} trips, {procs} processes', flush=True)
     out = []; rows = []

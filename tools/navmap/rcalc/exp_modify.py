@@ -16,8 +16,8 @@ def run(case, patches=None, overrides=None, graph=None, setup=None):
     rdb_emu.Tiles.data = data
     try:
         from rcalc_run import radio_route, block_keys, GRAPH
-        g = graph if graph is not None else pickle.load(open(GRAPH, 'rb')); keys = block_keys()
-        rr = radio_route(g, keys, case['a'], case['b'], start_dir=case.get('d0'), links=(tuple(case['k0']), tuple(case['kt'])), log=lambda *a: None, setup=setup)
+        g = graph if graph is not None else pickle.load(open(GRAPH, 'rb')); keys = block_keys(overrides)
+        rr = radio_route(g, keys, case['a'], case['b'], start_dir=case.get('d0'), links=tuple(tuple(case[k]) if case.get(k) else None for k in ('k0', 'kt')), log=lambda *a: None, setup=setup)
         return rr
     finally:
         rdb_emu.Tiles.data = orig

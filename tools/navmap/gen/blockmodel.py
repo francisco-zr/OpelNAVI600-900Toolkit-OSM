@@ -5,12 +5,19 @@ Model (dict):
   s0: [(type, payload)]                          size/type records
   s1, s6, s8, s10: bytes                         fixed-size entries
   s2, s3: [(head18, tail2, payload|None)]        24-byte entries (offset/count at +18/+20 rebuilt)
+  unit2, unit3: bytes per counted payload entry: 4, but 12 in the child list of level-2 blocks (nav00001.dat,
+                children = main blocks), where 8 zero bytes follow each entry's 4
   s4: [(b0, b1, n, extras|None, links|None)]     node records; extras = [(type, payload)], links = [u16]
   s5: [(f0, f1, f2, f3, mask, {bit: content})]   links; list0 = [(type, payload)], others bytes
   s7: [(in u16s bytes, out bytes, flags, [part])]  part = bytes or [(type, payload)] for flags bit 2
   s9: [(bytes, bytes, [(type, payload)])]
-Name references inside list0 records are resolved: type 0x3c payload -> ('NAME', entry bytes, rest),
-type 0x3d payload -> ('STR', head2, string bytes, rest).
+Name references inside list0 records are resolved: type 0x3c payload -> ('NAME', entry bytes, rest, offset),
+type 0x3d payload -> ('STR', head2, string bytes, rest, offset), types 0x71/0x72 payload -> ('NREF', head2, entry
+bytes, rest, offset) (0x71/0x72: an object at payload bytes 2-3 in the name heap, seen in level-2 blocks; the
+converter reads it). New records may leave the offset out.
+  heap: (offset, bytes) of the name heap, between the section table and the first section. Its objects overlap
+        and their ends are not always known, so encode(keep_heap=True) writes it back as it was, at the same
+        offset, and keeps the original offsets; only names without one are added after it.
 """
 import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..')); import navpaths  # noqa
 import struct
@@ -44,14 +51,20 @@ def parse(b):
     M = dict(hdr=dict(w1=w1, w2=w2, magic=magic, lon=lon, lat=lat, shift=shift, hk2=hk2, hoff=hoff,
                       hwords=b[0x1a:0x1a + 4 * hk], mask=mask, w0=w0))
     M['counts'] = {x: n for x, (o, n) in secs.items()}
+    tend = toff + 4 * len(bits); dstart = min([o for o, n in secs.values() if n and o >= tend] + [len(b)])
+    M['heap'] = (tend, b[tend:dstart])
     for x, (o, n) in secs.items():
         if x == 0: M['s0'] = tlvs(b, o, n)
         elif x in (1, 6, 8, 10): M[f's{x}'] = b[o:o + SEC_SZ[x] * n]
         elif x in (2, 3):
-            ents = []
+            ents = []; ps = sorted(struct.unpack_from('<HH', b, o + 24 * i + 18) for i in range(n))
+            ps = [q for q in ps if q[1]]
+            gaps = [(p2 - p) / pc for (p, pc), (p2, _) in zip(ps, ps[1:])]
+            unit = 12 if gaps and sum(gp == 12 for gp in gaps) * 2 > len(gaps) else 4
+            if unit != 4: M[f'unit{x}'] = unit
             for i in range(n):
                 e = b[o + 24 * i:o + 24 * i + 24]; po, pc = struct.unpack_from('<HH', e, 18)
-                ents.append((e[:18], e[22:24], b[po:po + 4 * pc] if pc else None))
+                ents.append((e[:18], e[22:24], b[po:po + unit * pc] if pc else None))
             M[f's{x}'] = ents
         elif x == 4:
             ns = []
@@ -74,8 +87,9 @@ def parse(b):
                         if bit == 0:
                             recs = []
                             for ty, pay in tlvs(b, lo, lc):
-                                if ty == 0x3c and len(pay) >= 2: pay = ('NAME', name_entry(b, u16(pay, 0)), pay[2:])
-                                elif ty == 0x3d and len(pay) >= 4: pay = ('STR', pay[:2], b[u16(pay, 2):b.index(0, u16(pay, 2)) + 1], pay[4:])
+                                if ty == 0x3c and len(pay) >= 2: pay = ('NAME', name_entry(b, u16(pay, 0)), pay[2:], u16(pay, 0))
+                                elif ty == 0x3d and len(pay) >= 4: pay = ('STR', pay[:2], b[u16(pay, 2):b.index(0, u16(pay, 2)) + 1], pay[4:], u16(pay, 2))
+                                elif ty in (0x71, 0x72) and len(pay) >= 4: pay = ('NREF', pay[:2], name_entry(b, u16(pay, 2)), pay[4:], u16(pay, 2))
                                 recs.append((ty, pay))
                             L[0] = recs
                         else: L[bit] = b[lo:lo + LIST_SZ[bit] * lc]
@@ -126,18 +140,22 @@ def enc_tlvs(recs, resolve=None):
     return bytes(out)
 
 
-def encode(M, size=None):
-    """Bytes of the block. size: page span to pad to (default: as needed, rounded to 4 KiB)."""
+def encode(M, size=None, keep_heap=False):
+    """Bytes of the block. size: page span to pad to (default: as needed, rounded to 4 KiB).
+    keep_heap: write the original name heap back unchanged (for original blocks with small changes)."""
     h = M['hdr']; mask = h['mask']; bits = [x for x in range(16) if mask >> x & 1]
     hk = len(h['hwords']) // 4; toff = 0x1a + 4 * hk
     O = _Out(); O.b += bytes(toff + 4 * len(bits))
     O.b[0x1a:0x1a + 4 * hk] = h['hwords']
     tab = {}
-    # name heap: every NAME / STR object used by list0 records
+    # name heap: every NAME / STR / NREF object used by list0 records
+    keep = keep_heap and M.get('heap') and M['heap'][0] == len(O.b)
+    if keep: O.b += M['heap'][1]; O.align(2)
+    def known(pay): return pay[-1] if keep and len(pay) == (4 if pay[0] == 'NAME' else 5) else None
     names = {}
     for f0, f1, f2, f3, m, L in M.get('s5', []):
         for ty, pay in L.get(0, []):
-            if isinstance(pay, tuple):
+            if isinstance(pay, tuple) and known(pay) is None:
                 obj = pay[1] if pay[0] == 'NAME' else pay[2]
                 if obj not in names: names[obj] = None
     for obj in names:
@@ -145,15 +163,20 @@ def encode(M, size=None):
         O.align(2)
 
     def resolve(pay):
-        if pay[0] == 'NAME': return struct.pack('<H', names[pay[1]]) + pay[2]
-        return pay[1] + struct.pack('<H', names[pay[2]]) + pay[3]
+        o = known(pay)
+        if pay[0] == 'NAME': return struct.pack('<H', names[pay[1]] if o is None else o) + pay[2]
+        return pay[1] + struct.pack('<H', names[pay[2]] if o is None else o) + pay[3]
 
     cnt = lambda x: M['counts'][x]
     if 0 in bits: tab[0] = (O.put(enc_tlvs(M['s0']), 2, False), cnt(0))
     if 1 in bits: tab[1] = (O.put(M['s1'], 4, False), cnt(1))
     ent23 = {}
-    for x in (2,):
-        if x in bits: ent23[x] = O.reserve(24 * cnt(x)); tab[x] = (ent23[x], cnt(x))
+    def fill23(x, base):
+        for i, (head, tail, pay) in enumerate(M[f's{x}']):
+            po = O.put(pay, 4) if pay else 0
+            O.b[base + 24 * i:base + 24 * i + 24] = head + struct.pack('<HH', po, len(pay) // M.get(f'unit{x}', 4) if pay else 0) + tail
+    if 2 in bits:                       # the card puts the child list's payloads right after it
+        o2 = O.reserve(24 * cnt(2)); tab[2] = (o2, cnt(2)); fill23(2, o2)
     # nodes
     if 4 in bits:
         o4 = O.reserve(6 * cnt(4), 2); tab[4] = (o4, cnt(4)); pair_slots = []
@@ -203,10 +226,7 @@ def encode(M, size=None):
             a = O.put(l0, 2) if l0 else 0; bb = O.put(l1, 2) if l1 else 0; c = O.put(enc_tlvs(recs), 2) if recs else 0
             struct.pack_into('<6H', O.b, o9 + 12 * i, a, len(l0) // 2, bb, len(l1) // 2, c, len(recs))
     if 3 in bits: ent23[3] = O.reserve(24 * cnt(3)); tab[3] = (ent23[3], cnt(3))
-    for x, base in ent23.items():
-        for i, (head, tail, pay) in enumerate(M[f's{x}']):
-            po = O.put(pay, 4) if pay else 0
-            O.b[base + 24 * i:base + 24 * i + 24] = head + struct.pack('<HH', po, len(pay) // 4 if pay else 0) + tail
+    for x, base in ent23.items(): fill23(x, base)
     for x in bits:
         if x not in tab: tab[x] = (0, cnt(x))
     for i, x in enumerate(bits):
@@ -217,3 +237,35 @@ def encode(M, size=None):
     if size is None: size = (used + 0xfff) & ~0xfff
     if used > size: raise ValueError(f'block needs {used:#x} bytes > {size:#x}')
     return bytes(O.b) + bytes(size - used)
+
+
+def patch_list4(b, old, new):
+    """The block bytes b (parsed as old) with the list-4 entries of new written in place, when new differs from old
+    only in the values of list-4 entries (same counts) and no changed list shares its bytes with another list.
+    Our encoder lays some blocks out differently from the card (a few bytes larger), so blocks around a
+    regenerated area, where only entries are renumbered, are better patched than encoded. None if not possible."""
+    if {k: v for k, v in old.items() if k != 's5'} != {k: v for k, v in new.items() if k != 's5'} or len(old['s5']) != len(new['s5']):
+        return None
+    b = bytearray(b)
+    mask = old['hdr']['mask']; toff = struct.unpack_from('<H', b, 0x18)[0]
+    bits = [x for x in range(16) if mask >> x & 1]
+    o5 = struct.unpack_from('<H', b, toff + 4 * bits.index(5))[0]
+    where = {}; used = {}
+    for i, (lo_, ln_) in enumerate(zip(old['s5'], new['s5'])):
+        if lo_[:5] != ln_[:5] or {x: v for x, v in lo_[5].items() if x != 4} != {x: v for x, v in ln_[5].items() if x != 4}: return None
+        m, off = struct.unpack_from('<HH', b, o5 + 12 * i + 8)
+        p = off
+        for bit in range(16):
+            if m >> bit & 1:
+                lo, lc = struct.unpack_from('<HH', b, p); p += 4
+                if bit:
+                    used.setdefault((lo, LIST_SZ[bit] * lc), []).append(i)
+                    if bit == 4: where[i] = (lo, lc)
+    for i, (lo_, ln_) in enumerate(zip(old['s5'], new['s5'])):
+        a, c = lo_[5].get(4, b''), ln_[5].get(4, b'')
+        if a == c: continue
+        if len(a) != len(c) or i not in where: return None
+        lo, lc = where[i]
+        if len(used[(lo, 4 * lc)]) > 1 or any(r != (lo, 4 * lc) and r[0] < lo + 4 * lc and lo < r[0] + r[1] for r in used): return None
+        b[lo:lo + 4 * lc] = c
+    return bytes(b)

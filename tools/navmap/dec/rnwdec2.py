@@ -27,6 +27,10 @@ def links(d, h):
             shape = [((h['lon'] + (a << s)) * K, (h['lat'] + (c << s)) * K) for a, c in (struct.unpack_from('<hh', d, P + so + 4 * k) for k in range(sc))]
         out.append(dict(f=[f0, f1, f2, f3], mask=mask, lists=lists, shape=shape))
     return out
+def blocks_of(d):
+    """headers of the blocks of a tile file's bytes, found by their page (a generated file may hold blocks at
+    other pages than the card, see gen/relink.py)"""
+    return [header(d, P) for P in range(0x1000, len(d), 0x1000) if is_block(d, P)]
 def all_blocks(f):
     d = open(os.path.join(D, f), 'rb').read()
     return d, [header(d, P) for P in range(0x1000, len(d), 0x1000) if is_block(d, P)]

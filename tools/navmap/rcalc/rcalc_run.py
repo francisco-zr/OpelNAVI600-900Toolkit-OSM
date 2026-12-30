@@ -16,23 +16,32 @@ GRAPH = os.path.join(navpaths.ROUTE_OUT, 'card_graph.pkl')
 FILES = ('nav29317.dat', 'nav29367.dat', 'nav29090.dat')
 
 
-def block_keys():
-    """(file, page) -> 8-byte key, taken from the neighbour lists (section 3) of every block."""
+def block_keys(overrides=None):
+    """(file, page) -> 8-byte key, taken from the neighbour lists (section 3) of every block.
+    overrides: {file: bytes} of generated files, whose blocks may have other sizes and pages (gen/relink.py):
+    their keys are taken from those files, and replace the card's keys of the same blocks."""
+    from rnwdec2 import header, is_block
     keys = {}
     by_hi = {}
     for f in os.listdir(RNW):
         if f.startswith('nav') and f != 'nav_root.dat':
             with open(os.path.join(RNW, f), 'rb') as fh:
                 by_hi[struct.unpack('<I', fh.read(4))[0] >> 16] = f
-    for f in FILES:
-        d, hs = all_blocks(f)
+    srcs = [all_blocks(f) for f in FILES]
+    for f, d in sorted((overrides or {}).items()):
+        srcs.append((d, [header(d, P) for P in range(0x1000, len(d), 0x1000) if is_block(d, P)]))
+    for d, hs in srcs:
         for h in hs:
             if 3 not in h['secs']: continue
             so, sc = h['secs'][3]
             for i in range(sc):
-                k = d[h['P'] + so + 24 * i:h['P'] + so + 24 * i + 8]
+                k = bytes(d[h['P'] + so + 24 * i:h['P'] + so + 24 * i + 8])
                 flags, sid = struct.unpack('<II', k)
                 if sid >> 16 in by_hi: keys[(by_hi[sid >> 16], flags >> 12 << 12)] = k
+    if overrides:
+        # a block that moved leaves its old page empty: drop keys that name no block of the generated file
+        for (f, P) in list(keys):
+            if f in overrides and not is_block(overrides[f], P): del keys[(f, P)]
     return keys
 
 
@@ -202,7 +211,8 @@ def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links
         res['states'].append((state, nxt, err))
         if state == 1:   # the country table at proc+0x6740 is now loaded
             emu.write(ent + 2, struct.pack('<16H', *emu.read(pr.proc + 0x6740, 16)))
-        if nxt in (0, 11, 12) or nxt == state or state == 9: break
+        # state 9 ends the run; EMU_FOLLOW=1 (diagnosis) follows the states the radio asks for after it
+        if nxt in (0, 11, 12) or nxt == state or state == 9 and not os.environ.get('EMU_FOLLOW'): break
         if stop_after is not None and state == stop_after: break
         state = nxt
     res['loaded'] = len(pr.r.loaded)

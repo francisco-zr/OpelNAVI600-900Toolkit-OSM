@@ -41,8 +41,8 @@ def shape_pts(M, k, a_pos):
     return out
 
 
-def collect(card, R):
-    """R = set of regenerated detail blocks (file, page).
+def collect(card, R, extra=None):
+    """R = set of regenerated detail blocks (file, page); extra = {Rb: link numbers} to keep as well.
     Returns dict(keep={Rb: {k_old: link info}}, nodes={(Rb, i_old): pos}, outer={Ob: model}, refs=[(Ob, link k, entry j, Rb, k_old)])"""
     nb = lambda M, i: card.key_block(M['s3'][i - 1][0][:8]) if 1 <= i <= len(M.get('s3', [])) else (None, None)
     outer = {}
@@ -64,6 +64,8 @@ def collect(card, R):
         M = card.model(*rb)
         for k, l in enumerate(M['s5'], 1):
             if any(nb(M, ni) in outer for t, ni in entries(l[5])): keep[rb][k] = None
+    for rb, ks in (extra or {}).items():
+        for k in ks: keep[rb].setdefault(k, None)
     nodes = {}
     for rb, ks in keep.items():
         M = card.model(*rb)
@@ -71,9 +73,11 @@ def collect(card, R):
             l = M['s5'][k - 1]; ln = link_nodes(M, k)
             info = dict(kind=l[0] >> 13, f=l[:4], L={x: v for x, v in l[5].items() if x not in (2, 4)}, l2=l[5].get(2), ents=entries(l[5]), nodes=ln)
             for i, fl in ln: nodes[(rb, i)] = node_pos(M, i)
-            if info['kind'] == 0:
+            if info['kind'] in (0, 4, 6):              # owners and copies hold both nodes
                 a = [i for i, fl in ln if not fl & 0x8000]; b_ = [i for i, fl in ln if fl & 0x8000]
-                if not a or not b_: info['kind'] = 'broken'; continue
+                if not a or not b_:
+                    if info['kind'] == 0: info['kind'] = 'broken'
+                    ks[k] = info; continue
                 pa, pb = node_pos(M, a[0]), node_pos(M, b_[0])
                 info['a'], info['b'] = a[0], b_[0]
                 info['pts'] = [pa] + shape_pts(M, k, pa) + [pb]
