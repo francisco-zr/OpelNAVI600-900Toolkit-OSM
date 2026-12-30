@@ -30,28 +30,38 @@ Format notes: `tools/docs/sd_map_format.md`. Emulator notes: `tools/docs/procnav
 export OPELNAVI_DATA=~/OpelNavi-datos      # folder with unpacked/, firmware/, osm/, work/
 cd tools/navmap/gen
 python3 osm_extract.py $OPELNAVI_DATA/osm/spain-latest.osm.pbf out/osm_es_region.pkl 0.05 40.1 1.0 41.2
-./gen_fit.sh out/osm_es_region.pkl out/rnw_v3 nav29317.dat:622592 nav29317.dat:1261568 \
+./gen_fit.sh out/osm_es_region.pkl out/rnw_v7 nav29317.dat:622592 nav29317.dat:1261568 \
     nav29317.dat:1949696 nav29367.dat:1130496 nav29090.dat:1736704      # Tortosa: 5 sub-tiles, 93 detail blocks
-python3 conv_gen.py out/rnw_v3             # firmware converter must accept every block
-python3 check_groups.py out/rnw_v3         # instance groups closed, flags as on the card
-python3 gen_route_test.py out/rnw_v3 6 1   # 6 random trips: emulated radio vs reference router
+python3 conv_gen.py out/rnw_v7             # firmware converter must accept every block
+python3 check_groups.py out/rnw_v7         # instance groups closed, flags as on the card
+python3 gen_route_test.py out/rnw_v7 21 2  # 21 random trips: emulated radio vs reference router
+python3 gen_route_test.py out/rnw_v7 --report   # compare the stored trips again, without the emulator
 ```
 
-One emulated route takes 1–3 minutes and about 1.5 GB of memory. Keep batches small; `gen_route_test.py` uses 2
-processes.
+`gen_fit.sh` sets `PYTHONHASHSEED=0`, so the same input gives byte-identical blocks. One emulated route takes 1–3
+minutes and about 1.5 GB of memory; `gen_route_test.py` runs as many processes as free memory allows
+(`navpaths.emu_procs()`, override with `EMU_PROCS`).
 
-## Status (2026-12-29)
+## Status (2026-12-30)
 
 - Format: blocks, nodes, links, turn costs, bans, level-1 members and instance groups are decoded. The
   firmware converter output matches the decoder on 380 blocks.
 - Emulator: the radio's route process runs to the finished route. On 39 trips with the original map, the
   hierarchy router gives the radio's route on 38; the last one is an exact cost tie.
 - Generator: Tortosa (5 sub-tiles, 98 blocks) is generated from OSM. All blocks pass the firmware
-  converter. Emulated radio routes on the generated data end in state 9 with the same cost as the
-  reference router (5 of 6 random trips; the 6th has no route in either).
+  converter. On 21 random trips (seed 2) the emulated radio finishes 19 without error; 14 are link for link the
+  reference router's route, with the same length to the unit (f2 units, destination link half) and the same
+  time within ±11 s. In the other 5 the radio takes a route that costs 3–49 s more in our model, which still
+  prices the radio's own route within a few seconds: some option our flat router sees is not open to the
+  radio (open). One trip has no radio route while the reference router finds one.
+- The radio's route list is a linked list (`rcalc/route_list.py`); with both start directions it holds one
+  route per direction.
 - Open:
   - Some blocks drop real roads to keep the original block size. The fix is to resize blocks, which changes
     their keys in sections 1/2/3, in other tiles and in `map/*.tci`.
   - Level-2 blocks (`nav00001.dat`) still point at old level-1 numbers.
+  - 77 copies/externals in blocks around the regenerated set are named by no own link (`check_groups.py`);
+    the original card has none. They have not stopped a test route yet, but the radio's check `0x34c744`
+    rejects such an item when its block is loaded.
   - Not done yet: names and address search (LID), display map, guidance sections 6/7/9, POIs.
   - Car test only after all of the above, on a copy of the card.

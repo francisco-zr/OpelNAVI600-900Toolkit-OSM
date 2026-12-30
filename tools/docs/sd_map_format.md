@@ -517,8 +517,10 @@ Checked on all 380 blocks of `nav29317`, `nav29367` and `nav29090` with
 A physical link is stored once by its **owner** block (kind 0, `f0 >> 13`). Around it, other blocks hold
 **copies** (kinds 4/6, with geometry) and **externals** (kinds 5/7, `f0` bit 13). All of them are
 *instances* of one link. Link list 4 holds `(u16 entry, u16 neighbour index in section 3)` pairs. Every
-instance lists **all the other instances** (the owner too). The radio uses these lists to give all instances
-one identity, a "slot" in a per-cluster u16 item array.
+instance lists **all the other instances** (the owner too), with one exception: **two externals that hold
+opposite ends of the link never list each other** (7,258 such pairs in the IBE files around Tortosa, 2,906 of
+them in different blocks; externals at the same end list each other in all 13,716 cases). The radio uses these
+lists to give all instances one identity, a "slot" in a per-cluster u16 item array.
 
 - **Entry flags depend on the target link only.** This holds with no exception for 8,666 targets in
   `nav29317`/`nav29367`:
@@ -543,6 +545,21 @@ one identity, a "slot" in a per-cluster u16 item array.
     one block never share a slot. `tools/navmap/gen/gen_region.py` therefore ends with a closure pass that
     rebuilds every group, fixes the flags and detaches duplicates. `tools/navmap/gen/check_groups.py`
     checks a set of files offline.
+- **Externals of one link at opposite ends must not list each other.** An external's converted record holds
+  only its local node: at `+0x10` when the node arm has bit 15 set, at `+0x12` when it is clear (the other field
+  is 0). The search loop (`0x2f8108`) expands a node arm by taking the instance that holds the link's slot and
+  reading its node at the far end, chosen by the **local** arm's bit 15 (`0x186d2c` reads `+0x10`, `0x186d48`
+  reads `+0x12`). When the owner block is not loaded, an external takes the slot itself and passes it through
+  list 4. If it passes it to an external at the other end, the search later asks that one for the end it does not
+  hold, reads 0, and `0x186cd0` dereferences a null pointer (unmapped access at `0x6`).
+  - Seen in the emulator on 11 of 21 trips over generated Tortosa data (three links), where the generator's
+    closure pass had made every instance list every other. With the card's rule the same 21 trips run without
+    error.
+  - The generator also left many such groups by cutting short road pieces at both ends where a narrow strip of
+    a third block lay between two others (252 in the three Tortosa files, against 194 on the card counting kinds
+    5 and 7). `gen_region.py` folds those pieces (`fold_middles`, `fold_links`): X | O | X becomes one X piece,
+    X | O | Y is split in the middle between X and Y. This also left fewer external links (7,333 → 4,112) and
+    fewer roads dropped for block size (1,276 → 911).
 - Node size/type records (`0x0f` turn costs, `0x77` turn bans) must have an **even total size**. Pad inside
   the payload. An odd size makes the converter jump to address 0 (`0x18ecd8`). The card bans U-turns at most
   nodes with a `0x77` record (2 arms: payload `02 09`).

@@ -10,6 +10,7 @@ from rdb_emu import RDB, RDB_OBJ, EmuError, M, RNW
 from fakes import Fakes
 from ann import s_at, raw
 from rnwdec2 import all_blocks
+from route_list import route_chain
 
 GRAPH = os.path.join(navpaths.ROUTE_OUT, 'card_graph.pkl')
 FILES = ('nav29317.dat', 'nav29367.dat', 'nav29090.dat')
@@ -143,7 +144,8 @@ def endpoint(g, keys, p, lid=None):
 
 def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links=(None, None), log=print, setup=None, stop_after=None, all_copies=True):
     """Run states 1 -> 5 -> 8 -> 9 of the radio's route process for A -> B (lon, lat).
-    Returns dict(links=[(link index, reverse)], elems=raw 0x74-byte elements, summary, text, states)."""
+    Returns dict(links=[(link index, reverse)], route=elements of the chosen route in order (0x74 bytes each),
+    elems=the whole element list as stored, summary, text, states)."""
     ea, eb = endpoint(g, keys, A, links[0]), endpoint(g, keys, B, links[1])
     if not ea['key'] or not eb['key']:
         raise ValueError(f'no block key for {ea["lid"] if not ea["key"] else eb["lid"]}')
@@ -205,7 +207,7 @@ def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links
         state = nxt
     res['loaded'] = len(pr.r.loaded)
     res['text'] = ''.join(x for x in pr.out if not x.startswith('<'))
-    elems = res.get('elems', [])
+    res['route'] = elems = route_chain(res.get('elems', []), res['summary'])   # 'elems' keeps the whole list
     links = [(struct.unpack_from('<H', e)[0] & 0x7fff, bool(struct.unpack_from('<H', e)[0] & 0x8000)) for e in elems]
     if len(links) > 1 and links[-1][0] == links[-2][0]:
         links = links[:-1]   # last element: the destination point on the final link

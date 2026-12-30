@@ -85,6 +85,13 @@ class Owner:
             for x, y in samples[blk]: buckets[(int(x // s.G), int(y // s.G))].append((x, y, bi))
         s.b = {k: np.array(v) for k, v in buckets.items()}
         s.cache = {}
+        s.idx = {b: i for i, b in enumerate(s.blocks)}
+
+    def addresses(s, blk, pts):
+        """can block blk store these points (inside its coordinate range)?"""
+        if blk not in s.idx: return False
+        x0, y0, x1, y1 = s.rng[s.idx[blk]]
+        return all(x0 <= x <= x1 and y0 <= y <= y1 for x, y in pts)
 
     def __call__(s, x, y):
         c = (int(x // CELL), int(y // CELL))
@@ -156,11 +163,94 @@ def split_at_borders(seg, pos, w, owner, newnode):
             prev = p
         cur.append((b, pb))
     res.append((o, cur))
+    res = fold_middles(res, owner, newnode)
     out = []
     for blk, c in res:
         c2 = [c[0]] + [q for q in c[1:-1] if metres(q[1], c[0][1]) > 0.5 and metres(q[1], c[-1][1]) > 0.5] + [c[-1]]
         if len(c2) < 2 or c2[0][0] == c2[-1][0] and len(c2) == 2: continue
         out.append(dict(pts=[q[1] for q in c2], a=c2[0][0], b=c2[-1][0], way=w['id'], tags=w['tags'], blk=blk))
+    return out
+
+
+FOLDS = collections.Counter()
+
+
+def fold_middles(res, owner, newnode):
+    """Pieces [(block, [(node, point)])] of one road, cut where the owning block changes. A middle piece, cut at
+    both ends (X | O | Y), would have externals in two other blocks holding opposite ends. When O is not loaded
+    the radio gives the link's slot to one of the externals, and the search, arriving through the other, asks it
+    for the wrong end node (null pointer in 0x186cd0, seen in the emulator). So: X | O | X becomes one X piece;
+    X | O | Y gives the first half of O's piece to X and the second half to Y, at a new node in the middle."""
+    i = 1
+    while i < len(res) - 1:
+        (bx, px), (bo, po), (by, py) = res[i - 1], res[i], res[i + 1]
+        if None in (bx, bo, by) or bo in (bx, by):
+            i += 1; continue
+        if bx == by:
+            merged = px + po[1:] + py[1:]
+            if owner.addresses(bx, [q[1] for q in merged]):
+                res[i - 1:i + 2] = [(bx, merged)]; FOLDS['middle piece merged (X|O|X)'] += 1
+                i = max(1, i - 1); continue
+            i += 1; continue
+        cum = [0.0]
+        for (_, a), (_, b) in zip(po, po[1:]): cum.append(cum[-1] + metres(a, b))
+        half = cum[-1] / 2; k = next(j for j in range(1, len(po)) if cum[j] >= half)
+        t = (half - cum[k - 1]) / ((cum[k] - cum[k - 1]) or 1)
+        (_, a), (_, b) = po[k - 1], po[k]
+        mp = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+        first, second = po[:k] + [(None, mp)], [(None, mp)] + po[k:]
+        if not (owner.addresses(bx, [q[1] for q in first]) and owner.addresses(by, [q[1] for q in second])):
+            FOLDS['middle piece kept (out of range)'] += 1; i += 1; continue
+        m = newnode(mp); first[-1] = second[0] = (m, mp)
+        res[i - 1:i + 2] = [(bx, px + first[1:]), (by, second + py[1:])]; FOLDS['middle piece split (X|O|Y)'] += 1
+    return res
+
+
+def fold_links(links, pos, owner):
+    """The same rule as fold_middles on the merged graph: merge_links can join two end pieces of different ways
+    into one link of block O that runs from a 2-arm node joined to block X to a 2-arm node joined to block Y.
+    X == Y: the link goes to X. X != Y: it is split in the middle, first half to X, second half to Y.
+    Links with other blocks at both ends where an end is a junction are left (the original card has those too)."""
+    at = collections.defaultdict(list)
+    for l in links: at[l['a']].append(l); at[l['b']].append(l)
+    plan = {}; touched = set()
+    for l in links:
+        O = l['blk']
+        if l['a'] == l['b']: continue
+        oa = [x for x in at[l['a']] if x is not l]; ob = [x for x in at[l['b']] if x is not l]
+        Ba, Bb = {x['blk'] for x in oa} - {O}, {x['blk'] for x in ob} - {O}
+        if not Ba or not Bb: continue
+        if len(oa) != 1 or len(ob) != 1:
+            FOLDS['link with other blocks at both ends kept (junction)'] += 1; continue
+        if id(l) in touched or id(oa[0]) in plan or id(ob[0]) in plan:
+            FOLDS['link with other blocks at both ends kept (neighbour changed)'] += 1; continue
+        (X,), (Y,) = Ba, Bb
+        if X == Y:
+            if owner.addresses(X, l['pts']): plan[id(l)] = ('move', X)
+            else: FOLDS['link with other blocks at both ends kept (out of range)'] += 1; continue
+        else:
+            cum = [0.0]
+            for a, b in zip(l['pts'], l['pts'][1:]): cum.append(cum[-1] + metres(a, b))
+            half = cum[-1] / 2; k = next(j for j in range(1, len(cum)) if cum[j] >= half)
+            t = (half - cum[k - 1]) / ((cum[k] - cum[k - 1]) or 1)
+            a, b = l['pts'][k - 1], l['pts'][k]; mp = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            p1, p2 = l['pts'][:k] + [mp], [mp] + l['pts'][k:]
+            if not (owner.addresses(X, p1) and owner.addresses(Y, p2)):
+                FOLDS['link with other blocks at both ends kept (out of range)'] += 1; continue
+            plan[id(l)] = ('split', X, Y, mp, p1, p2)
+        touched.update((id(oa[0]), id(ob[0])))
+    out = []; new_id = [min(k for k in pos if isinstance(k, int))]
+    for l in links:
+        d = plan.get(id(l))
+        if d is None: out.append(l); continue
+        if d[0] == 'move':
+            out.append(dict(l, blk=d[1])); FOLDS['link moved to its neighbours\' block'] += 1; continue
+        _, X, Y, mp, p1, p2 = d
+        m = new_id[0] = new_id[0] - 1; pos[m] = mp      # new negative node id, like the cut nodes
+        for blk, pts, a, b in ((X, p1, l['a'], m), (Y, p2, m, l['b'])):
+            ln = sum(metres(u, v) for u, v in zip(pts, pts[1:]))
+            out.append(dict(l, blk=blk, pts=pts, a=a, b=b, len=ln, f2=max(1, min(0xffff, int(round(ln / LEN_UNIT))))))
+        FOLDS['link split between its neighbours\' blocks'] += 1
     return out
 
 
@@ -358,7 +448,7 @@ def main():
         except Exception: pass
     owner = Owner(samples, ranges); log('areas from', len(samples), 'blocks')
     links, pos = build_graph(osm, owner, inset)
-    log('links in region', len(links), 'blocks', len(inset))
+    log('links in region', len(links), 'blocks', len(inset)); log('border pieces', dict(FOLDS))
     # urban: residential streets around
     res_grid = set()
     for l in links:
@@ -376,6 +466,7 @@ def main():
     for i, l in enumerate(links):
         l['f0'], l['f1'], l['f2'], l['len'] = link_attrs(l, urban)
     links = merge_links(links, pos, {r['via'] for r in osm['restrictions']}, urban)
+    links = fold_links(links, pos, owner); log('border links', dict(FOLDS))
     import json
     FPATH = os.path.join(outdir, 'factors.json'); FACT = json.load(open(FPATH)) if os.path.exists(FPATH) else {}
     budget = {}
@@ -713,6 +804,7 @@ def main():
                 cent[tb] = (sum(x for x, y in ps) / len(ps), sum(y for x, y in ps) / len(ps))
             except Exception: cent[tb] = None
         return cent[tb]
+    ban_pairs = collections.defaultdict(set)
     for b in sorted(inset):
         M = copy.deepcopy(card.model(*b)); ids = per.get(b, [])
         own = {i: k for k, i in enumerate(ids, 1)}
@@ -751,6 +843,8 @@ def main():
                     elif r['type'].startswith('only_'): bans |= {(a, o) for o in range(len(arms)) if o not in outs}
                 stats['restrictions applied'] += 1
             if bans and len(arms) >= 2: extras.append((0x77, ban_record(len(arms), bans)))
+            for a, o in bans:                          # for the reference router: (link in, its end here, link out, its end)
+                if arms[a][1] is not None and arms[o][1] is not None: ban_pairs[n].add((arms[a][1], arms[a][2], arms[o][1], arms[o][2]))
             if extras: recs4.append((0, 0 if len(arms) >= 3 else len(arms), 3, [extras], refs))
             else: recs4.append((0, len(arms), 2, None, refs))
         s5 = []
@@ -855,10 +949,29 @@ def main():
                 if ok: par[find((b, k))] = find((tb, t & 0x3ff))
     groups = collections.defaultdict(list)
     for x in list(par): groups[find(x)].append(x)
+    ext_ends = {}
+    def ext_end(b, k):
+        """0 or 0x8000: which end of the link an external's node is (its node arm's bit 15); None if not an external"""
+        M = mdl(b)
+        if M['s5'][k - 1][0] >> 13 not in (5, 7): return None
+        if b not in ext_ends:
+            d = collections.defaultdict(set)
+            for r in M['s4']:
+                for x in r[4] or []:
+                    if x & 0xc00 == 0xc00: d[x & 0x3ff].add(x & 0x8000)
+            ext_ends[b] = d
+        e = ext_ends[b].get(k, set())
+        return next(iter(e)) if len(e) == 1 else None
+    def share(x, y):
+        """Do two instances list each other? On the card every pair does, except two externals at opposite ends of
+        the link (0 exceptions either way in the IBE files). If they did, an external without its owner loaded
+        could pass its slot to the other, and the search would ask it for the end it does not hold."""
+        ea, eb = ext_end(*x), ext_end(*y)
+        return not (ea is not None and eb is not None and ea != eb)
     for g_ in groups.values():
         owners = [x for x in g_ if mdl(x[0])['s5'][x[1] - 1][0] >> 13 == 0]
         if len(owners) != 1: stats['instance groups with %s owners' % ('no' if not owners else 'several')] += 1; continue
-        if len({b for b, k in g_}) < len(g_):
+        if any(x[0] == y[0] and share(x, y) for i, x in enumerate(g_) for y in g_[i + 1:]):
             # a block cannot list itself, so two instances of one link in one block never share a slot and one of
             # them stays without (radio error 0x22800015). Keep one per block (the owner, else the highest index:
             # the kept original, which outer blocks point at) and detach the others: no list4, so 0x30a01c lets
@@ -880,6 +993,7 @@ def main():
             M = mdl(b); l = M['s5'][k - 1]; out = b''; old = fringe.entries(l[5])
             for tb, tk in g_:
                 if tb == b: continue
+                if not share((b, k), (tb, tk)): stats['externals at opposite ends: not listed'] += 1; continue
                 ni = neighbour_index(M, tb)
                 if ni is None: stats['group member not a neighbour'] += 1; continue
                 out += struct.pack('<HH', tk, ni)
@@ -926,7 +1040,8 @@ def main():
         json.dump(FACT, open(FPATH, 'w'), indent=0)
         print('some blocks did not fit: nothing written; smaller budgets saved in', FPATH, '- run again'); sys.exit(3)
     for f, b in over.items(): open(os.path.join(outdir, f), 'wb').write(bytes(b))
-    pickle.dump(dict(graph=graph, links=links, l1links=l1links, num=num, mains=mains, inset=sorted(inset)), open(os.path.join(outdir, 'gen.pkl'), 'wb'))
+    pickle.dump(dict(graph=graph, links=links, l1links=l1links, num=num, mains=mains, inset=sorted(inset),
+                     bans={n: sorted(v) for n, v in ban_pairs.items()}), open(os.path.join(outdir, 'gen.pkl'), 'wb'))
     for k, v in sorted(stats.items()): print(f'  {k}: {v}')
 
 

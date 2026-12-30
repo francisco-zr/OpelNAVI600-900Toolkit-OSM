@@ -134,9 +134,25 @@ Route list: a container (flag `0x20000` at `+0x44`) holds one sub-list per level
 |---|---|
 | `+0` | u16 link number in its road block (bit 15 = travelled against the link direction) |
 | `+4` | u32; 0 on a marker element where the route changes network level (its coordinates are 0) |
+| `+0x10` | u32 index, counted from 1, of the **next element**; `0x10000` (or 0) on the last one |
 | `+0x24` | i32 lon, i32 lat of the link's **end point** in the direction of travel (360°/2³² units) |
 | `+0x2c` | u32 distance still to go to the destination, in length units of about 2.39 m |
 | `+0x30` | u32 time still to go, probably in seconds |
+
+The route list is a **linked list** through `+0x10`. With one start entry point (start direction fixed) the
+elements are stored in order, and `+0x10` of element `i` is `i + 2` (checked on all 3,552 elements of the 39
+validation trips). With both directions of the start link given, the list holds one route per entry point and
+the routes share their common tail. The car's own direction (the first entry point) can get "drive the start
+link, turn round, then the best route": its head is the start link the other way, with the U-turn cost and the
+link's time on top. The summary that state 9 prints describes the best route only: its length (the return of
+`0x1ab5e0`) and time (`0x1ab560`) equal `+0x2c` and `+0x30` of the best route's first element.
+`tools/navmap/rcalc/route_list.py` (`route_chain`) follows the list from that element; `radio_route` returns it as
+`route`, and the whole list as `elems`.
+
+**Route length.** `+0x2c` counts the start link whole and the destination link half, in `f2` units (256
+coordinate units, 2.389 m), rounded down. Over generated Tortosa data (`tools/navmap/gen/gen_route_test.py`), on
+every trip where the radio's route is link for link the reference router's (5 trips on one version, 14 of 19 on
+the next), the summary length equals the sum of `f2` along the route (destination link half) to the unit.
 
 Link numbers are local to each road block, and a link on a block border exists in both blocks, so
 an element is identified by its number together with its end point. On longer trips the route

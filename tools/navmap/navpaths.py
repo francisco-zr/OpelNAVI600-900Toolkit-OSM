@@ -37,3 +37,13 @@ os.makedirs(ROUTE_OUT, exist_ok=True) if os.path.isdir(DATA) else None
 
 # a public test origin (Tortosa railway station); override with OPELNAVI_ORIGIN="lon,lat"
 ORIGIN = tuple(float(x) for x in os.environ.get('OPELNAVI_ORIGIN', '0.52288,40.80712').split(','))
+
+
+def emu_procs(per_proc_gb=1.8, reserve_gb=1.5):
+    """Processes for emulated route batches: one route needs about 1.5 GB. Override with EMU_PROCS."""
+    if os.environ.get('EMU_PROCS'): return max(1, int(os.environ['EMU_PROCS']))
+    try:
+        avail = next(int(l.split()[1]) for l in open('/proc/meminfo') if l.startswith('MemAvailable:')) / 2 ** 20
+    except (OSError, StopIteration):
+        return 2
+    return max(1, min(os.cpu_count() or 1, int((avail - reserve_gb) / per_proc_gb)))
