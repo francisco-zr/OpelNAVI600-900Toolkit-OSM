@@ -5,7 +5,7 @@ import sys, os, json, pickle, struct
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dec'))
 import rdb_emu
 LOADS = []
-def run(case, patches=None, overrides=None, graph=None):
+def run(case, patches=None, overrides=None, graph=None, setup=None):
     orig = rdb_emu.Tiles.data
     def data(s, f):
         if f not in s.cache:
@@ -17,7 +17,7 @@ def run(case, patches=None, overrides=None, graph=None):
     try:
         from rcalc_run import radio_route, block_keys, GRAPH
         g = graph if graph is not None else pickle.load(open(GRAPH, 'rb')); keys = block_keys()
-        rr = radio_route(g, keys, case['a'], case['b'], start_dir=case.get('d0'), links=(tuple(case['k0']), tuple(case['kt'])), log=lambda *a: None)
+        rr = radio_route(g, keys, case['a'], case['b'], start_dir=case.get('d0'), links=(tuple(case['k0']), tuple(case['kt'])), log=lambda *a: None, setup=setup)
         return rr
     finally:
         rdb_emu.Tiles.data = orig

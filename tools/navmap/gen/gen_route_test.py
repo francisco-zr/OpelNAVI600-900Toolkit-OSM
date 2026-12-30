@@ -6,7 +6,7 @@ python gen_route_test.py <gen dir> --report [file.json]    compare again the tri
 Both sides use the length the radio sees: f2 × LEN_UNIT (2.39 m units). Route length is counted like the radio's
 summary: the start link whole and the destination link half.
 """
-import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..')); import navpaths  # noqa
+import math, os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..')); import navpaths  # noqa
 import sys, os, json, math, pickle, random, heapq, collections, struct
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen_region import heading, metres, LEN_UNIT
@@ -52,17 +52,52 @@ def can(l, forward):
     return not (l['f1'] & (0x20 if forward else 0x10))
 
 
+# For travel time the radio takes the earth as 40,000 km round: one f2 unit is 256 * 4e7 / 2^32 = 2.3842 m there,
+# not the 2.3887 m of the length summary. Each link's time is rounded to whole seconds before the turn is added.
+LEN_TIME = 256 * 40_000_000 / 2 ** 32
+
+
 def link_time(i):
-    return links[i]['f2'] * LEN_UNIT / (speed(links[i]) / 3.6)
+    return links[i]['f2'] * LEN_TIME / (speed(links[i]) / 3.6)
 
 
-def route(i0, it, d0=None):
+def link_cost(i):
+    """whole seconds, as the radio adds them"""
+    return math.floor(link_time(i) + 0.5)
+
+
+def dest_cost(i):
+    """the destination link counts half: its whole seconds halved, rounded down"""
+    return link_cost(i) // 2
+
+
+def path_cost(path):
+    """the radio's time for a path [(link, forward)]: start link whole, turns, destination link half"""
+    c = link_cost(path[0][0])
+    for (i, fw), (j, fw2) in zip(path, path[1:]):
+        n = links[i]['b'] if fw else links[i]['a']
+        c += turn_cost(n, i, 1 if fw else 0, j, 0 if fw2 else 1) + link_cost(j)
+    return c - link_cost(path[-1][0]) + dest_cost(path[-1][0])
+
+
+def in_chain(state, link, prev):
+    while state:
+        if state[0] == link: return True
+        state = prev.get(state)
+    return False
+
+
+def route(i0, it, d0=None, blocks=None):
     """Dijkstra over (link, forward) states; start link counted fully, destination link half (radio convention).
-    d0: start direction (True = forward), None = either."""
+    d0: start direction (True = forward), None = either.
+    blocks: detail blocks (file, page) the radio loaded; links elsewhere are not used.
+    As in the radio, a route does not use a link twice, except to turn round at once on the same link: on the
+    generated Tortosa data the flat search took two such loops (out along a road, round a service road, back
+    along it) and the radio did not."""
     pq = []; best = {}
     for fw in (True, False):
         if d0 is not None and fw != d0: continue
-        if can(links[i0], fw): heapq.heappush(pq, (link_time(i0), i0, fw, None))
+        if can(links[i0], fw): heapq.heappush(pq, (link_cost(i0), i0, fw, None))
     prev = {}
     while pq:
         c, i, fw, pr = heapq.heappop(pq)
@@ -71,20 +106,22 @@ def route(i0, it, d0=None):
         if i == it:
             path = []; s = (i, fw)
             while s: path.append(s); s = prev[s]
-            return c - link_time(it) / 2, path[::-1]
+            return c - link_cost(it) + dest_cost(it), path[::-1]
         l = links[i]; n = l['b'] if fw else l['a']; e_in = 1 if fw else 0
         for j, e in by_node[n]:
             fw2 = e == 0
             if not can(links[j], fw2): continue
             if (i, e_in, j, e) in BANS.get(n, ()): continue
-            heapq.heappush(pq, (c + turn_cost(n, i, e_in, j, e) + link_time(j), j, fw2, (i, fw)))
+            if blocks is not None and links[j]['blk'] not in blocks: continue
+            if j != i and in_chain((i, fw), j, prev): continue
+            heapq.heappush(pq, (c + turn_cost(n, i, e_in, j, e) + link_cost(j), j, fw2, (i, fw)))
     return None, None
 
 
 def path_units(path):
     """route length in f2 units as the radio's summary counts it: destination link half"""
     if not path: return None
-    return sum(links[i]['f2'] for i, fw in path[:-1]) + links[path[-1][0]]['f2'] / 2
+    return sum(links[i]['f2'] for i, fw in path[:-1]) + links[path[-1][0]]['f2'] // 2
 
 
 def pick(rng, n):
@@ -105,9 +142,13 @@ def radio(case):
     la, lb = links[a], links[b]
     ka = (num[a][0][0], num[a][0][1], num[a][1]); kb = (num[b][0][0], num[b][0][1], num[b][1])
     mid = lambda l: l['pts'][len(l['pts']) // 2]
+    box = {}
+    def setup(emu, pr, res): box['pr'] = pr
     try:
-        rr = run(dict(a=mid(la), b=mid(lb), k0=ka, kt=kb), overrides=over, graph=G['graph'])
-        return dict(states=rr['states'], links=rr['links'], summary=rr.get('summary'), elems=[e.hex() for e in rr.get('elems', [])])
+        rr = run(dict(a=mid(la), b=mid(lb), k0=ka, kt=kb), overrides=over, graph=G['graph'], setup=setup)
+        blocks = sorted([f, p] for f, p, slot, n in box['pr'].r.loaded.values())
+        return dict(states=rr['states'], links=rr['links'], summary=rr.get('summary'), elems=[e.hex() for e in rr.get('elems', [])],
+                    blocks=blocks)
     except Exception as e:
         return dict(error=repr(e)[:300])
 
@@ -141,8 +182,10 @@ def compare(case, r):
     """one stored trip -> report row"""
     from route_list import route_chain
     a, b = case
-    c, path = route(a, b)
+    blocks = {tuple(x) for x in r['blocks']} if r.get('blocks') else None   # older runs did not store them
+    c, path = route(a, b, blocks=blocks)
     mine = [(i, fw) for i, fw in path] if path else []
+    fc, fpath = route(a, b) if blocks else (c, path)                       # flat: every block
     st = [tuple(x) for x in r.get('states', [])]
     good = bool(st) and tuple(st[-1][:2]) == (9, 9)          # state 9 finished; (9, 6) = no route
     summ = r.get('summary') or {}
@@ -154,12 +197,15 @@ def compare(case, r):
     # the radio's own path, costed and measured on the generated graph
     rpath = [(i, fw) for i, fw in rl] if rl and not unresolved else None
     same = good and rl == mine
+    radio_path_time = path_cost(rpath) if rpath else None
+    tie = good and not same and c is not None and radio_path_time == c   # another route of the same cost
     shared = len(set(rl) & set(mine)) / max(1, len(set(mine))) if good else 0.0
     return dict(a=a, b=b, states=st, good=good, same=same, shared=shared, unresolved=unresolved,
                 radio_n=len(rl), radio_units=radio_units, radio_time=radio_res,
-                radio_path_units=path_units(rpath) if rpath else None,
+                radio_path_units=path_units(rpath) if rpath else None, radio_path_time=radio_path_time, tie=tie,
                 mine_n=len(mine), mine_units=path_units(path), mine_time=c,
-                mine=mine, radio_links=rl, error=r.get('error'))
+                mine=mine, radio_links=rl, error=r.get('error'), on_blocks=blocks is not None,
+                flat_time=fc, flat_same=fpath == path)
 
 
 def fmt(x):
@@ -169,19 +215,26 @@ def fmt(x):
                ('no route' if x['mine_time'] is None else f"{x['mine_n']} links {x['mine_time']:.0f} s")
     m = lambda u: f'{u * LEN_UNIT:.0f} m' if u is not None else '-'
     dl = f"{x['radio_units'] - x['mine_units']:+.1f} u" if x['mine_units'] is not None and x['radio_units'] is not None else ''
-    s = (f"{x['a']}->{x['b']}: {'SAME' if x['same'] else 'DIFF'} | radio {x['radio_n']} links {x['radio_time']} s "
+    s = (f"{x['a']}->{x['b']}: {'SAME' if x['same'] else 'TIE' if x['tie'] else 'DIFF'} | radio {x['radio_n']} links {x['radio_time']} s "
          f"{x['radio_units']} u ({m(x['radio_units'])}) | mine {x['mine_n']} links "
          f"{x['mine_time']:.1f} s {x['mine_units']} u ({m(x['mine_units'])}) | length diff {dl}")
     if not x['same']:
         s += f" | shared {x['shared']:.0%}"
-        if x['radio_path_units'] is not None: s += f"; radio path on my graph {x['radio_path_units']} u"
+        if x['radio_path_units'] is not None:
+            s += f"; radio path on my graph {x['radio_path_time']} s {x['radio_path_units']} u"
         if x['unresolved']: s += f"; {x['unresolved']} radio elements unresolved"
+    if x['on_blocks'] and not x['flat_same']:
+        ft = 'no route' if x['flat_time'] is None else f"{x['flat_time']:.1f} s"
+        s += f' | flat (all blocks): {ft}'
     return s
 
 
 def report(rows):
     good = [x for x in rows if x['good']]
-    print(f"radio finished: {len(good)}/{len(rows)}; same path: {sum(x['same'] for x in good)}/{len(good)}")
+    print(f"radio finished: {len(good)}/{len(rows)}; same path: {sum(x['same'] for x in good)}/{len(good)}; "
+          f"other path of the same cost: {sum(x['tie'] for x in good)}")
+    rp = [x for x in good if x['radio_path_time'] is not None]
+    if rp: print(f"radio time = its own path costed here: {sum(x['radio_path_time'] == x['radio_time'] for x in rp)}/{len(rp)}")
     both = [x for x in good if x['mine_time'] is not None]
     if both:
         dt = [x['radio_time'] - x['mine_time'] for x in both]

@@ -151,8 +151,21 @@ link's time on top. The summary that state 9 prints describes the best route onl
 
 **Route length.** `+0x2c` counts the start link whole and the destination link half, in `f2` units (256
 coordinate units, 2.389 m), rounded down. Over generated Tortosa data (`tools/navmap/gen/gen_route_test.py`), on
-every trip where the radio's route is link for link the reference router's (5 trips on one version, 14 of 19 on
-the next), the summary length equals the sum of `f2` along the route (destination link half) to the unit.
+every trip where the radio's route is link for link the reference router's (18 of 19 finished trips), the summary
+length equals the sum of `f2` along the route (destination link half) to the unit.
+
+**Route time.** The summary resistance is whole seconds, built link by link:
+`round(f2 * 2.3842 m / speed)` for each link (half up), plus the turn cost into the next link (whole seconds
+from the node's turn matrix, or the U-turn table), with the start link whole and the destination link as
+`its whole seconds // 2`. For time the radio takes one f2 unit as `256 * 40,000,000 / 2^32 = 2.3842 m` (the
+earth as 40,000 km round), not the `2.3887 m` of the length summary: one factor in 0.99777..0.99845 fits all
+1,288 links of the 18 identical trips, and 40,000 / 40,075 = 0.99813. With this model the time of each of
+the 19 radio routes, costed on the generated graph, equals the radio's summary to the second.
+
+**No link twice.** A route does not use the same link twice, except to turn round on it at once (link back,
+then the same link forward). On generated data a flat search turned round by driving out along a road, round a
+service road and back along the same road; the radio took a dearer route without the loop (2 trips), and a
+short emulated trip that needs a turn confirmed that turning round at once on one link is allowed.
 
 Link numbers are local to each road block, and a link on a block border exists in both blocks, so
 an element is identified by its number together with its end point. On longer trips the route

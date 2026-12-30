@@ -49,11 +49,14 @@ minutes and about 1.5 GB of memory; `gen_route_test.py` runs as many processes a
 - Emulator: the radio's route process runs to the finished route. On 39 trips with the original map, the
   hierarchy router gives the radio's route on 38; the last one is an exact cost tie.
 - Generator: Tortosa (5 sub-tiles, 98 blocks) is generated from OSM. All blocks pass the firmware
-  converter. On 21 random trips (seed 2) the emulated radio finishes 19 without error; 14 are link for link the
+  converter. On 21 random trips (seed 2) the emulated radio finishes 19 without error; 18 are link for link the
   reference router's route, with the same length to the unit (f2 units, destination link half) and the same
-  time within ±11 s. In the other 5 the radio takes a route that costs 3–49 s more in our model, which still
-  prices the radio's own route within a few seconds: some option our flat router sees is not open to the
-  radio (open). One trip has no radio route while the reference router finds one.
+  time to the second. The 19th is a tie: the radio's route and ours both cost 740 s, in the radio (emulated
+  with each start direction fixed) and in the reference router. The other 2 trips have no route in either.
+  The reference router uses the radio's time model (see `procnav_emu_README.md`, "Route time").
+  - The reference router follows two rules of the radio: detail links only in the blocks the radio loaded
+    (read from the emulator, as `route/hier.py` does for the original map), and no link used twice in a route
+    except to turn round on it at once.
 - The radio's route list is a linked list (`rcalc/route_list.py`); with both start directions it holds one
   route per direction.
 - Open:
