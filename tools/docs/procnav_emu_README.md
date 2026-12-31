@@ -320,7 +320,8 @@ round the same city block, with the same link lengths and turn costs in a differ
   States 1–11 update them: RouteStatus through `0x217190` → `0x327a70`, ProcessStatus through `0x327158` /
   `0x327528`. An update copies the new value to property `+0x3c` and calls `0x7dd020`, which notifies the
   registered clients in other threads. The emulator used to stub the senders. Now it makes the properties
-  (`0x7dbe60`, the framework registration, and `0x7dd020` are stubbed) and keeps every update in
+  (`0x7dbe60`, the framework registration, is stubbed for the route process, which has no property server, and
+  `0x7dd020` for its two properties) and keeps every update in
   `radio_route(...)['status']`. `EMU_PROPS=0` gives the old stubs. Routes do not change (regression 22/22).
 - **Route list hand-over.** State 9 runs twice:
   - the first call computes the route;
@@ -427,7 +428,8 @@ round the same city block, with the same link lengths and turn costs in a differ
     `radio_route` fills each country's default speeds after state 1 on both paths.
   - **Emulator glue.** The handler asks the state chart (`proc+0x1c0`, absent here) whether it accepts an event
     (`0x7de394`): `activate` answers no while the job is taken. An empty object at `proc+0x1c0` instead made the
-    route states loop. The handler replies through `proc+0x34`: a fake channel.
+    route states loop. The handler answers the job at once (MethodResult, `0x31c95c`) through `proc+0x34`, a
+    server channel of application `0x1e`; `activate` hands the answer to RIF (`0x27560c`).
 - **After the route** (`RouteInfo.deliver_status`, works):
   - Message opcodes, from the thread message maps (entries of 16 bytes: service | 0x45, opcode << 16 | function,
     handler): 2 MethodStart, 5 abort, 6 error, 7 MethodResult, 8 status, 0xa/0xb/0xc result first/middle/last.
@@ -496,7 +498,8 @@ round the same city block, with the same link lengths and turn costs in a differ
     order, `vCreateRouteInfoListSets` reaches the route's last element (LastCompl = number of links) and RI sets
     RouteInfoStatus PARTIAL.
   - RI asks for categories 0 three times (its configured list); its own reader reports them as invalid.
-- **RIF's channels** (`0x26df84`: open(thread id, service), slot k at `rif + 4k`): 1-10 the route processes
+- **RIF's channels** (`0x26df84`: open(thread id, service) through the channel factory, slot k at `rif + 4k`):
+  1-10 the route processes
   (threads `0x1e`, `0x2a`-`0x32`, RCFI `0x2c`), 11 thread `0x26`, 12 thread `0x14` IntNaviFI (`0x16`), 13 thread
   `0x14` service `0xa`, 14 thread `0x27` **posfi** (`0x1e`, positioning), 15 thread `0x1f` **rgfi** (`0x1f`,
   guidance interface RGIF), 16 thread `0x33`, 17 thread `0x34` = RI, 18 thread `0x36` service `0x50`.
@@ -526,10 +529,16 @@ round the same city block, with the same link lengths and turn costs in a differ
   route, segment). While the THDB route (`0x274d44`) has `+0x1c` set, RIF parks the request as a
   `rc_rif_tclContextGetRouteInfo` (context manager, type 7) and answers it from the RouteInfoStatus handler
   (`0x27890c` → `0x2760f0`). With the statuses delivered, RIF answers with `rcfi_tclMsgGetRouteInfoMethodResult`
-  (about 460 bytes for a 20-link trip) on its own channel, addressed to the asker.
+  (1216 bytes for a 20-link trip, FI version 22) on its own channel, addressed to the asker.
 - RIF also wants the **vehicle's position**: posfi property `0x10` from thread `0x27` (RIF handler `0x279028` →
-  `0x277b1c`, stored at THDB `+0x834c`: link, direction, tile). Without it RIF reports "current pos not in
-  routelist -> driver disregards route" and "OneCellLength is 0".
+  `0x277b1c`, stored at THDB `+0x834c`: one-cell `+0x18`, direction `+0x20` (2 = against the link), key parts
+  `+0x2a`/`+0x2c`/`+0x30`, longitude `+0xc`, latitude `+0x14`). `vUpdatePropertyRouteInfoFirstElement` (`0x270ac4`)
+  compares it with the route's first element; otherwise "current pos not in routelist -> driver disregards
+  route", and RIF asks the master for a new route (RCFI `0x906`).
+- **Geometry units.** Static constructor `.ctors[395]` (`0x7a22b4` → `0x7a224c`) fills doubles in `.bss`
+  `0x10645f8`-`0x1064618` (EMU → metres 2.384185791015625 at `0x1064608`, used by `0x7a1fa4`; 1609.344; ...).
+  Without them RIF's position on the route divides by zero ("OneCellLength is 0"). `rcalc_run.Process` runs it
+  (`EMU_UNITS=0` skips it, diagnosis only).
 - Emulator glue found on the way:
   - A message object holds its data pointer twice (`+4` and the kind-1 handle at `+0x10`); receivers read the
     header through the handle, so a copied message must update both.
@@ -538,8 +547,98 @@ round the same city block, with the same link lengths and turn costs in a differ
     components that base.
   - `rcalc_run` catches the route process's RouteStatus / ProcessStatus notifications at `0x7dd020`; every other
     property goes through the framework's code.
-- Not done yet: the positioning thread (posfi, thread `0x27`) or a faithful position for RIF, and the guidance
-  threads (RGIF thread `0x1f`, the worker and SPEECH, built by `0x357674`) that take the GetRouteInfo result.
+- **Channels, dispatch, system state, FI versions** (`ri_emu`, the radio's own code except the OS send):
+  - AMT header (0x20 bytes): `+0` source application, `+2` target application, `+4` size, `+8` version 2, `+0xb`
+    type (`0x45` service data, `0x40`/`0x42`/`0x44` others), `+0xc`/`+0xe` source / target sub-id, `+0x10` time,
+    `+0x14` service, `+0x16` register id, `+0x18` function, `+0x1a` opcode, `+0x1c` command counter.
+  - Client channel `rtf_tclClientSideOutChannel` (vtable `0xc778a0`): slot 4 `0x7d9310(chan, msg, prio, fn,
+    opcode, counter, ...)` writes version, type, function, opcode and tail-calls slot 6 `0x7d9420` (applications,
+    service, register id, counter, time stamp from syscall `0x430064`), which calls slot 9, the OS send. Server
+    channel `rtf_tclServerSideOutChannel` (`0xc77b70`): slot 4 `0x7d9fc4(chan, msg, prio, context, opcode, ...)`
+    addresses the message from a message context (`rc_tclMsgContext`, ctor `0x12d8d0`; header → context
+    `0x7da258`, context → header `0x7da2e4`); slot 8 is the OS send. The emulator's channel factory
+    (`rtf_tclChannelFactory`: slot 4 input, 6 client, 8 server) gives fakes whose vtables hold these methods; the
+    OS sends are kept in `RouteInfo.sent`.
+  - Base thread init `0x173554` → `0x7e402c`: input channel `+0x30`, server channel `+0x34`, property server
+    `+0x38` (`0x7dbdcc`), message receiver `+0x40`, dispatcher `+0x3c` (`rtf_tclMessageDispatcher`, slot 2
+    `0x7e8e7c`: by header type; service messages go through the thread's message map, vtable slot 15, entries
+    `{u8 tag, u16 service, u16 function, u16 opcode, u32 handler, u32 this-adjust}`; the dispatcher frees the
+    message), client channel `+0x1bc` to application `0x22` service `0x1d` (system state) and the thread's system
+    state chart (thread slot 48: `+0x1c8` definition, `+0x1c0` engine). It runs for RIF, RI and the guidance threads.
+  - System state (CCA base map `0x10647d0`, service `0x1d`): the thread's start (slot 21) sends ConnectTask
+    (function 1); the master (application `0x22`) answers it (opcode 7), sends TransitionRequest (function 5,
+    status; FI ctor `0x7cab58`, `+0x10` the state), the thread answers StateReached (function 3). State 3 is Normal;
+    the guidance threads refuse requests in other states (`0x38bb6c`: `0x7de394(chart, 3)`).
+  - FI versions: a thread decodes and encodes with the version its client registered (application slot 35,
+    `0x9c9774`; `0x357bd8` in guidance). The application's table (`0x11e550`, filled by static constructor 45
+    `0x177a94`) gives rcfi `0x2c` 22.0, rgfi `0x1f` 22, IntNaviFI `0x16` 22, posfi `0x1e` 17, `0xa` 16, `0x18` 15;
+    other services 0xffff (newest). `Fakes.component` answers these and `RouteInfo.fi_msg` serializes in them.
+    With version 0 everywhere (the old fakes) the chain worked, but RIF's TripStatus property (always the newest
+    format) could not be read by RGIF.
+- **OS timers** (`ri_emu`): `rtf_tclTimer` (`0x7ca448`) creates an OS timer whose callback `0x7ca488` calls the
+  timer object's slot 7 (vOnAlarm). Syscalls `0x3f0464` create, `0x420364` set (milliseconds, period; 0 stops),
+  `0x400164` delete; `RouteInfo.advance(ms)` moves the OS clock (syscall `0x430064`) and fires what falls due.
+- **Client channels and FI versions inside the threads.** The real client channel (`0xc794f0`, base ctor
+  `0x7d8528`) keeps `+0xc` source, `+0xe` target, `+0x12` service, `+0x14`/`+0x16` FI major / minor, `+0x18`
+  register id; slot 10 (`0x7d9060`) returns the major. The factory takes the version from the build's per-service
+  table (entries `0x7d8b2c`: `+8` service, `+0xa` major, `+0xc` minor). The emulator's channels carry
+  `Fakes.fi_version(service)` there. With version 0, RG decoded ExtrapolatedPositions in the wrong format and
+  asked for a 290 MB buffer.
+- **Positioning** (`rcalc/pos_emu.py`): the six pc threads (PCALCDIS `0x1a`, DR `0x1b`, LDB `0x1c`, PRESENT `0x1d`,
+  HORIZON `0x25`, PCSELECT `0x27`) built as `0x4b11e0` does (`.ctors` 80-280), the resource information answer
+  (DefaultDataset FULL), and `set_position(loc)` = posfi SetPositionByLocation (`0x31`):
+  - `+0x20` is the car's direction, an e8 angle counterclockwise from north (1/256 turns, `0xff` any). With
+    "any", DR keeps the link's own direction, so a car on a link driven against its digitising direction is
+    "not in routelist". `guide_chain.route_locations` gives each location its travel heading.
+  - `+0x28` deltaPos: DR puts the car that many metres back along the road (50 put it on the previous link); 0
+    = at the point.
+  - DR's spot handler `0x4f1c48` reads for each cell the link (`+8 & 0x3ff`), the WGS84 point and the distance
+    `+0x3c` (smallest wins), then `vSetBestPositionOnOnecell` (`0x4ee450`) projects the point onto the link.
+  - In the guidance destination list (`fi_tcl_NavSpotDestinationOneCellDesc`, 100 bytes, ctor `0x2b7acc`),
+    `+0x60` is the index in the access point list. With an empty list it must be `0xffff`; 0 crashes
+    StartGuidance in `0x451238`.
+  - CreateTrip with FI `+8 = 1` and no start location starts at the vehicle position (THDB trip record `+8` =
+    1, "tracked").
+  - Sensors (cmb_sensorfi) are not emulated: the car stays where `set_position` put it.
+- **The guidance threads** (`rcalc/guide_emu.py`): RGIF (`0x1f`, `rg_tclRGInterface`), RG (`0x20`,
+  `rg_tclRouteGuidance`) and SPEECH (`0x23`, `rg_tclSpeech`), built as `0x357674` does: ctor(thread, guidance
+  component, process application = component `+0x28`), init slot 13, after the component's static constructors
+  (`.ctors` 68-78); then brought to state Normal. RG's ctor takes the SPEECH thread as a 4th argument (kept at
+  `rg+0x298`, used by `0x3f3808` at StartGuidance). Without a trace device (`/dev/trace` refused), RG's init gets
+  past its trace classes.
+  - `Guidance.start(pc)` delivers the threads' start-up requests to positioning and to the system manager
+    (`0x22`), and sends ServiceStatus "available" for the services their maps watch.
+    - RG compares the DataSetId of every NavPosition with `rg+0x228` and drops positions of another data set
+      ("inval.DatasetId", handler `0x42f790`).
+    - `rg+0x228` comes from intnavifi MediumAvail (service `0x16`, function `0xf27`, ctor `0x12ded8`: `+8`
+      MediumId, `+0xc` DataSetId, `+0x14` DataAvailability, `+0x1c` DataAccessEnabled), which `pos_emu` answers
+      for the system manager.
+  - StartGuidance (rgfi `0x101`; FI ctor `0x382af8`: trip `+0xc`, segment `+0x14`; `Guidance.start_guidance`):
+    - RGIF registers to RIF's TripStatus (RCFI `0x8`; `rcfi_tclMsgTripStatusStatus`: trip, segment,
+      **Tracked** byte `+0x18`, list of routes) and checks it (`0x38c108`; state at `rgif+0x284`, `0x3833f8`).
+    - The trip must be Tracked: RIF builds TripStatus from the THDB trip record (`0x2746e0`: record `+8`
+      tracked), so the trip has to be created from the vehicle position with the car on the route. Otherwise
+      RGIF answers "StartGuidance RCCOMP error" (`0xd`).
+  - CCA opcodes: 1 Get, 2 MethodStart, 3 UpReg, 4 RelUpReg, 6 Status, 7 MethodResult, 8 Error.
+  - rgfi function ids: StartGuidance `0x101`, StopGuidance `0x102`, GuidanceMode `0x103`,
+    ChangeGuidanceMode `0x104`, GuidanceStatus `0x105`, SetUserProfiles `0x107`, DistanceToNextManeuver
+    `0x121`, TurnToInfo `0x122`, NextManeuverDescriptor `0x141`, NextMapManeuverDescriptor `0x142`,
+    SignPostAndLaneInfo `0x143`, CurrentGuidanceDescriptor `0x150`, NextGuidanceDescriptors `0x151`,
+    DistanceToCurrentManoeuvre `0x152`, RetriggerAcousticOutput `0x161`, CurrentLaneInfo `0x191`.
+  - RGIF serves only GuidanceStatus and GuidanceMode. RG serves the manoeuvre properties itself
+    (`Guidance.subscribe`: UpReg to `0x20`).
+  - `python3 rcalc/guide_chain.py --drive` runs the whole chain on the Tortosa test trip and moves the car one
+    position per link. RG updates the properties on every NavPosition. The distance to the next manoeuvre
+    matches the link geometry within 4 m (210, 169, 152 ... m; 686 m on the next stretch).
+  - **Voice:** SPEECH is not reached yet.
+    - RG asks SPEECH for a sentence (`0x37fcb4` → `0x442194` → `0x364cf8`, cmb_voicefi SpeakSentence `0x20` /
+      SpeakCategorizedSentence `0x25` to application `0x12`) only when the speech data is loaded.
+    - That state lives in SPEECH's load decision (`LD_tclLoadDecision` at `speech+0x25c`): the guarded record
+      `speech+0x31c` (`+8` and `+0xc`) is filled from the voice server's SpeechData statuses (Integrity `0x12`,
+      Memory `0x13`, Format `0x14`, Customer `0x16`, Contents `0x15`, Download `0x10`) and TTS properties
+      (`0x50`, `0x51`).
+    - The voice server (cmb_voice) and its speech data are on the radio's flash, not on the card. Emulating it
+      would mean inventing its answers.
 
 ## Unicorn pitfall: hooks and delay slots
 

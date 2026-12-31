@@ -6,6 +6,8 @@ from unicorn import mips_const as M
 
 FAKE_PAGE = 0x7f000000   # stub addresses for fake vtables (no code there; hooks answer)
 FAKE_SIZE = 0x100000
+# service -> address of its FI major version (minor at -2) in the application's table (0x11e550)
+FI_MAJOR = {0xa: 0xfb74f4, 0x16: 0xfb746c, 0x18: 0xfb74c4, 0x1e: 0xfb740e, 0x1f: 0xfb73b8, 0x2c: 0xfb747c}
 
 
 class Fakes:
@@ -18,6 +20,7 @@ class Fakes:
         s.next = FAKE_PAGE
         s.calls = []
         s.names = {}
+        s._versions = {}
 
     def obj(s, name, size=0x400, slots=96, impl=None):
         """Allocate an object of `size` bytes whose vtable has `slots` stubbed methods.
@@ -39,10 +42,23 @@ class Fakes:
         s.names[o] = name
         return o
 
+    def fi_version(s, svc):
+        """The FI major version of service svc in this build, as the application gives it (0x11e550, the table
+        filled by static constructor 45, 0x177a94: rcfi 0x2c 22, rgfi 0x1f 22, ...); 0xffff (the newest) for the
+        services it does not list, as 0x9c9774 answers then."""
+        if not s._versions:
+            s.emu.call(0x177a94)
+            s._versions = {svc: struct.unpack('<H', s.emu.read(a, 2))[0] for svc, a in FI_MAJOR.items()}
+        return s._versions.get(svc, 0xffff)
+
     def component(s, name, impl=None):
-        """A fake component object (the CCA application a thread belongs to). Properties keep it through a second
-        base at +0x28 (rtf_tclProperty +0x10): that base gets its own fake vtable, '<name>_svc' (slot 10 is asked
-        before notifying the clients, slot 14 for a client's interface version; 0 = no objection / any)."""
+        """A fake component object (the CCA application a thread belongs to). Slot 35 (application 0x9c9774:
+        (service, register id) -> the FI version the client registered with; a thread decodes and encodes with it)
+        answers the build's version of the service: every client of this build registers with it. Properties keep
+        the component through a second base at +0x28 (rtf_tclProperty +0x10): that base gets its own fake vtable,
+        '<name>_svc' (slot 10 is asked before notifying the clients, slot 14 for a client's interface version; 0 =
+        no objection / any)."""
+        impl = {35: lambda e: s.fi_version(e.arg(1) & 0xffff), **(impl or {})}
         o = s.obj(name, impl=impl)
         s.emu.write(o + 0x28, struct.pack('<I', s.emu.u32(s.obj(name + '_svc'))))
         return o

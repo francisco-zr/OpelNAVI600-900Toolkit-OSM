@@ -82,6 +82,10 @@ class Process:
 
     def __init__(s):
         s.r = RDB(); emu = s.emu = s.r.emu; s.fk = Fakes(emu)
+        # the unit constants of the geometry library (.ctors entry 395, 0x7a22b4 -> 0x7a224c: doubles at
+        # 0x10645f8-0x1064618 in .bss, e.g. EMU -> metres 2.384185791015625 at 0x1064608, used by 0x7a1fa4); without
+        # them RIF's position on the route divides by a zero link length ('OneCellLength is 0')
+        if os.environ.get('EMU_UNITS') != '0': emu.call(0x7a22b4)
         emu.stub(0x7e1604, ret=0); emu.stub(0x7e1660, ret=0)   # mutex lock / unlock
         s.out = []
         s.msgs = []
@@ -89,7 +93,9 @@ class Process:
         # route result files written by state 9 with the trace on: kept in memory
         s.files = {}; s.fds = {}
         def _open(e):
-            name = s_at(e.arg(0)) or '?'; fd = 100 + len(s.fds); s.fds[fd] = name; s.files[name] = b''; return fd
+            name = s_at(e.arg(0)) or '?'
+            if name == '/dev/trace': return -1   # no trace device: every trace class is off (0x4f5c, 0x500c)
+            fd = 100 + len(s.fds); s.fds[fd] = name; s.files[name] = b''; return fd
         def _write(e):
             fd, n = e.arg(0), e.arg(2)
             if fd in s.fds: s.files[s.fds[fd]] += bytes(e.read(e.arg(1), n))
@@ -113,7 +119,9 @@ class Process:
             def _w(uc, acc, addr, size, value, user):
                 print(f'  write {addr - s.proc:#x} = {value & 0xffffffff:#x} at pc {emu.reg(M.UC_MIPS_REG_PC):#x} bt {emu.backtrace(4)}')
             emu.uc.hook_add(UC_HOOK_MEM_WRITE, _w, begin=lo, end=lo + 7)
-        emu.call(0x217ae8, s.proc, s.fk.component('app'), 0x1e, s.fk.obj('arg3'), RDB_OBJ)
+        # (process, application, application id, component: +0x1d0, whose slot 35 gives the FI version the
+        # process decodes RIF's jobs with, database)
+        emu.call(0x217ae8, s.proc, s.fk.component('app'), 0x1e, s.fk.component('arg3'), RDB_OBJ)
         # the member allocations of the thread's init method 0x2193e4 (without its OS parts)
         st = s.proc + 0x1d8
         for fn, off in ((0x20dd14, 0x6794), (0x31d874, 0x1c70), (0x30a9b8, 0x4474), (0x2edb68, 0x668c), (0x2a0588, 0x6728)):
@@ -133,7 +141,9 @@ class Process:
         # (RI's RouteInfoStatus, ...) go through the framework's code.
         s.status = []
         if os.environ.get('EMU_PROPS') != '0':
-            emu.stub(0x7dbe60, ret=0)   # register the property with the framework
+            # register the property with the framework: the route process has no property server; other threads'
+            # servers (rtf property server, vtable 0xc77e18: RIF, RI, guidance) take theirs
+            emu.stub(0x7dbe60, lambda e: 'jumped' if e.arg(0) and emu.u32(e.arg(0)) == 0xc77e18 else 0)
             def _notify(e):   # (kind, value bytes, data of the RouteStatus vector at value +0x54)
                 p = e.arg(0)
                 kind = {emu.u32(s.proc + 0x679c): 'RouteStatus', emu.u32(s.proc + 0x67a0): 'ProcessStatus'}.get(p)
@@ -191,46 +201,57 @@ def endpoint(g, keys, p, lid=None):
     return dict(lid=lid, dist=dd, key=keys.get((f, P)), link=k)
 
 
-def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links=(None, None), log=print, setup=None, stop_after=None, all_copies=True, via_rif=False):
+def link_copies(g, keys, e, dirs, all_copies=True):
+    """Clusters and entries of endpoint e (endpoint()) for the directions dirs (True = against the link): a link on a
+    block border exists in both blocks; like map matching, give every copy (each in its own cluster, direction bit
+    adjusted to the copy's orientation). Returns ([(block key, 0)], [(cluster index, link | 0x8000 if against)])."""
+    al = g.get('alias', {}); L = g['links']; lid = e['lid']; can = al.get(lid, lid)
+    cl, en = [(e['key'], 0)], [(0, e['link'] | (0x8000 if d else 0)) for d in dirs]
+    if not all_copies: return cl, en
+    ref = L.get(lid)
+    for cp in [a for a, b in al.items() if b == can] + [can]:
+        if cp == lid or cp not in L or not ref or keys.get((cp[0], cp[1])) is None: continue
+        pa, ra, rb = g['pos'][L[cp]['a']], g['pos'][ref['a']], g['pos'][ref['b']]
+        same = (pa[0] - ra[0]) ** 2 + (pa[1] - ra[1]) ** 2 <= (pa[0] - rb[0]) ** 2 + (pa[1] - rb[1]) ** 2
+        ci = len(cl); cl.append((keys[(cp[0], cp[1])], 0))
+        en += [(ci, cp[2] | (0x8000 if (d if same else not d) else 0)) for d in dirs]
+    return cl, en
+
+
+def spot_location(cl, en, where):
+    """Clusters and entries (link_copies) -> the spot location ri_emu builds (RouteInfo._spot)."""
+    dirs = {}
+    for ci, l in en: dirs.setdefault((ci, l & 0x7fff), set()).add(bool(l & 0x8000))
+    if any(d == {False} for d in dirs.values()):
+        raise ValueError('a spot destination cannot give only the link direction (start_dir)')
+    return dict(where=where, clusters=[k for k, _ in cl],
+                cells=[(ci, l, 1 if d == {False, True} else 2) for (ci, l), d in dirs.items()])
+
+
+def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links=(None, None), log=print, setup=None, stop_after=None, all_copies=True, via_rif=False, position=None):
     """Run states 1 -> 5 -> 8 -> 9 of the radio's route process for A -> B (lon, lat).
     Returns dict(links=[(link index, reverse)], route=elements of the chosen route in order (0x74 bytes each),
     elems=the whole element list as stored, summary, text, states).
-    via_rif: build the job through the radio's route interface (ri_emu) instead of writing it by hand."""
+    via_rif: build the job through the radio's route interface (ri_emu) instead of writing it by hand.
+    position (with via_rif): position(pr, ri, spot at A) gives RIF a vehicle position there before CreateTrip (pos_emu),
+    and the trip starts at the vehicle position, as when the driver navigates from where the car is (TripStatus
+    'tracked')."""
     ea, eb = endpoint(g, keys, A, links[0]), endpoint(g, keys, B, links[1])
     if not ea['key'] or not eb['key']:
         raise ValueError(f'no block key for {ea["lid"] if not ea["key"] else eb["lid"]}')
     pr = Process(); emu = pr.emu
     # both directions of the start and destination links (bit 15 = against the link direction)
     # the start is the car's position: its first entry point acts as the driving direction
-    # a link on a block border exists in both blocks: like map matching, give every copy of the start and
-    # destination link (each in its own cluster, direction bit adjusted to the copy's orientation)
-    def copies(e, dirs):
-        al = g.get('alias', {}); L = g['links']; lid = e['lid']; can = al.get(lid, lid)
-        cl, en = [(e['key'], 0)], [(0, e['link'] | (0x8000 if d else 0)) for d in dirs]
-        if not all_copies: return cl, en
-        ref = L.get(lid)
-        for cp in [a for a, b in al.items() if b == can] + [can]:
-            if cp == lid or cp not in L or not ref or keys.get((cp[0], cp[1])) is None: continue
-            pa, ra, rb = g['pos'][L[cp]['a']], g['pos'][ref['a']], g['pos'][ref['b']]
-            same = (pa[0] - ra[0]) ** 2 + (pa[1] - ra[1]) ** 2 <= (pa[0] - rb[0]) ** 2 + (pa[1] - rb[1]) ** 2
-            ci = len(cl); cl.append((keys[(cp[0], cp[1])], 0))
-            en += [(ci, cp[2] | (0x8000 if (d if same else not d) else 0)) for d in dirs]
-        return cl, en
-    cs, es = copies(ea, [False, True] if start_dir is None else [bool(start_dir)])
-    cd, ed = copies(eb, [False, True])
+    cs, es = link_copies(g, keys, ea, [False, True] if start_dir is None else [bool(start_dir)], all_copies)
+    cd, ed = link_copies(g, keys, eb, [False, True], all_copies)
     if via_rif:
         # the radio's own request chain (ri_emu): CreateTrip with spot destinations -> StartRouteCalculation ->
         # the master's route job -> the route process's ActivateRouteCalculation fills ids, locations, options
         from ri_emu import RouteInfo, dataset_id
         ri = pr.ri = RouteInfo(pr); ri.announce_dataset(dataset_id() or 1)   # pr.ri: for setup / later steps
-        def spot(cl, en, where):
-            dirs = {}
-            for ci, l in en: dirs.setdefault((ci, l & 0x7fff), set()).add(bool(l & 0x8000))
-            if any(d == {False} for d in dirs.values()):
-                raise ValueError('a spot destination cannot give only the link direction (start_dir)')
-            return dict(where=where, clusters=[k for k, _ in cl],
-                        cells=[(ci, l, 1 if d == {False, True} else 2) for (ci, l), d in dirs.items()])
-        ri.activate(ri.start_route(ri.create_trip(spot(cs, es, A), spot(cd, ed, B), dict(fast=fast, short=short, green=green))))
+        start = spot_location(cs, es, A)
+        if position is not None: position(pr, ri, start); start = None
+        ri.activate(ri.start_route(ri.create_trip(start, spot_location(cd, ed, B), dict(fast=fast, short=short, green=green))))
     else:
         pr.set_locdesc(0x1d14, cs, es, A)
         pr.set_locdesc(0x1e04, cd, ed, B)

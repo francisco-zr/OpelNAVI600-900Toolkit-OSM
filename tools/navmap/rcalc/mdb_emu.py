@@ -33,6 +33,7 @@ import navpaths  # noqa: F401  (paths)
 from rdb_emu import EmuError, M, RNW, Tiles
 
 MDB_SIZE = 0x500
+MDB_APP = 0x19         # the map database thread's application id (thread 0x19)
 MSG_VTABLE = 0xbba4e0   # amt message object
 # message object tail as the firmware leaves it after serialising (seen on fi_msg results)
 MSG_TAIL = bytes.fromhex('10e7c800200000000800000001000000') + bytes(4)
@@ -100,9 +101,8 @@ class MapDataBase:
 
     def get_road_path_info(s, msg):
         """IntNaviFI GetRoadPathInfo MethodStart (0x20602) -> 0x16bbe0. The data access state chart loads the route's
-        clusters (tclDvdAccessOptimizer -> readcluster) and the answer goes out on the thread's own queue (send(message,
-        6, target)). Returns the answers as messages for RI: header service 0x16, function 0x602, opcode 7 for a
-        single answer, 0xa / 0xb / 0xc for first / middle / last parts (bSendResultStream 0x1f9088)."""
+        clusters (tclDvdAccessOptimizer -> readcluster) and the answer goes out through the thread's server channel,
+        addressed by the request's context (bSendResultStream 0x1f9088). Returns those messages."""
         emu = s.emu; k = len(s.ri.sent)
         r = emu.call(0x16bbe0, s.mdb, msg, max_insns=4_000_000_000) & 0xffffffff
         if r: raise EmuError(f'GetRoadPathInfo: MDB returned {r:#x}')
@@ -115,15 +115,10 @@ class MapDataBase:
         else:
             raise EmuError('GetRoadPathInfo: request pool never empties')
         if emu.call(0x7de394, chart, 0) & 0xff: emu.call(0x1659b8, chart, max_insns=100_000_000)
-        out = [m for m, a2, fn, ch in s.ri.sent[k:] if str(ch) == f'self@{s.mdb:#x}']
-        ops = [7] if len(out) == 1 else [0xa] + [0xb] * (len(out) - 2) + [0xc]
-        msgs = []
-        for m, op in zip(out, ops):
-            n = emu.u32(m + 8); d = bytearray(emu.read(emu.u32(m + 4), n))
-            d[0x14:0x16] = struct.pack('<H', 0x16); d[0x18:0x1a] = struct.pack('<H', 0x602); d[0x1a] = op
-            dp = emu.alloc(n + 8, bytes(d))
-            msgs.append(emu.alloc(0x28, struct.pack('<IIIII', MSG_VTABLE, dp, n, 1, dp) + MSG_TAIL))
-        return msgs
+        # MDB's answers to the requester: the server channel writes the header from the request's context (service
+        # 0x16, function 0x602, opcode 7, or 0xa / 0xb / 0xc for first / middle / last part)
+        return [m for m, a2, fn, ch in s.ri.sent[k:] if ch.startswith('reply_')
+                and emu.read(emu.u32(m + 4), 2) == struct.pack('<H', MDB_APP)]
 
     # ---- the RNW data server ----------------------------------------------------------------------------
     def _root_rec(s, t):
@@ -182,7 +177,7 @@ class MapDataBase:
         """dap_rnw_readcluster (0x101). Request: u8 order type, u32 DataSetId, u32, u32, shared memory name, string,
         then a list of (u32 flags, u16 used size, u16 tile id >> 16, u8 parts). Result: the same list, each element
         a fi_tcl_ClusterResultInfo: NavClusterId (8 bytes as requested), fi_tcl_StructureReference = four
-        fi_tcl_MemPos (offset, size) in the shared memory, u16 error. Parts (bits of the request byte, see the
+        fi_tcl_MemPos (offset, size) in the shared memory, u16 error (0xffff none). Parts (bits of the request byte, see the
         loader's copy 0xb683ac): 1 = the cluster (its first u16, the used size, is checked against the key),
         2 = the block's annex (aexNNNNN.dat), 8 = the fourth position (not served yet)."""
         emu = s.emu; q = d[0x20:]
@@ -195,7 +190,7 @@ class MapDataBase:
         out = [struct.pack('<I', n)]; at = 0
         for _ in range(n):
             key8 = q[p:p + 8]; parts = q[p + 8]; p += 9
-            pos = [(0xffffffff, 0)] * 4; err = 0
+            pos = [(0xffffffff, 0)] * 4; err = 0xffff   # 0xffff: no error (the reader 0xb685e0 checks it)
             try:
                 f, page, blk = s.tiles.block(key8)
                 blk = blk[:struct.unpack_from('<H', blk, 0)[0]]

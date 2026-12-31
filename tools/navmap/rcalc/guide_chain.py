@@ -7,20 +7,50 @@ messages -> MDB loads the clusters through the emulated RNW data server (card fi
 answer is "none" -> RI builds its route-info list sets, RouteInfoStatus PARTIAL then COMPLETE, sent to RIF ->
 GetRouteInfo (as the guidance interface asks it) answered by RIF.
 
-    python3 guide_chain.py [lon,lat lon,lat]      (default: Estació de Tortosa -> Hospital Verge de la Cinta)
+With --drive the car is placed at the start (pos_emu), the trip starts at the vehicle position, guidance starts
+(guide_emu: RGIF, RG, SPEECH) and the car is moved along the route, one position per link; each step prints RG's
+distance to the next manoeuvre and the manoeuvre properties that changed.
+
+    python3 guide_chain.py [--drive] [lon,lat lon,lat]   (default: Estació de Tortosa -> Hospital Verge de la Cinta)
 """
 import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..')); import navpaths  # noqa
-import sys, pickle
-from rcalc_run import radio_route, GRAPH, block_keys
+import sys, math, pickle
+from rcalc_run import radio_route, GRAPH, block_keys, endpoint, link_copies, spot_location
 from mdb_emu import MapDataBase
+from pos_emu import Positioning
+from guide_emu import Guidance, PROPS
 
 A = (0.52288, 40.80712); B = (0.52420, 40.81115)   # Estació de Tortosa -> Hospital Verge de la Cinta
 
 
+def route_locations(g, keys, r, frac=0.5):
+    """Spot locations along route r (radio_route's result), one per detail link of the route, at frac of its
+    length in travel direction: [(link id, reverse, location)], for pos_emu's set_position (the car driving the
+    route). Main-road (level 1) elements are skipped: positions are on detail links."""
+    import rcalc_geo as G
+    out = []
+    for k, rev, lv in G.resolve_elems(r['route'])[0]:
+        if lv or k not in g['links']: continue
+        sh = g['links'][k]['shape']; sh = sh[::-1] if rev else sh
+        seg = [((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 for (x1, y1), (x2, y2) in zip(sh, sh[1:])]
+        want = frac * sum(seg); where = sh[-1]; p1, p2 = sh[-2], sh[-1]
+        for (p1, p2), d in zip(zip(sh, sh[1:]), seg):
+            if want <= d and d:
+                t = want / d; where = (p1[0] + t * (p2[0] - p1[0]), p1[1] + t * (p2[1] - p1[1])); break
+            want -= d
+        e = endpoint(g, keys, where, k)
+        if not e['key']: continue
+        loc = spot_location(*link_copies(g, keys, e, [False, True]), where)
+        # travel heading, degrees clockwise from north (set_position gives it to DR as the car's direction)
+        loc['heading'] = math.degrees(math.atan2((p2[0] - p1[0]) * math.cos(math.radians(p1[1])), p2[1] - p1[1])) % 360
+        out.append((k, rev, loc))
+    return out
+
+
 def statuses(ri, sends):
-    """The RouteInfoStatus statuses among RI's sends: property sends (opcode 6) addressed by a client context."""
-    return [m for m, a2, fn, ch in sends if str(ch) == f'self@{ri.ri:#x}' and m in ri.send_ctx
-            and (ri.send_args.get(m) or [0])[0] == 6]
+    """The RouteInfoStatus statuses among RI's sends: replies to RIF (application 0x21) with function 0xe, opcode 6."""
+    return [m for m, a2, fn, ch in sends if ch == 'reply_0x21' and fn == 0xe
+            and ri.emu.read(ri.emu.u32(m + 4) + 0x1a, 1)[0] == 6]
 
 
 def to_rif(ri, sends, log, what):
@@ -33,15 +63,28 @@ def to_rif(ri, sends, log, what):
     return out
 
 
-def chain(a, b, log=print):
-    g = pickle.load(open(GRAPH, 'rb')); keys = block_keys(); P = []
-    r = radio_route(g, keys, a, b, via_rif=True, setup=lambda emu, pr, res: P.append(pr), log=lambda *x: None)
+def chain(a, b, log=print, position=False):
+    """position: the car is placed at a first (pos_emu: posfi SetPositionByLocation, matched NavPosition to RIF)
+    and the trip starts at the vehicle position (TripStatus 'tracked'); the Positioning object is ri.pc."""
+    g = pickle.load(open(GRAPH, 'rb')); keys = block_keys(); P = []; early = {}
+
+    def place(pr, ri, loc):   # before CreateTrip: positioning up, RIF registered to its NavPosition, car placed
+        early['mdb'] = MapDataBase(ri); k = len(ri.sent)
+        pc = ri.pc = Positioning(ri, early['mdb']); pc.route[0x21] = ri.rif
+        early['ups'] = ri.rif_start()
+        pc.start(ri.sent[k:])
+        res, nav = pc.set_position(loc)
+        log('position: SetPositionByLocation result opcode', res, '; NavPositions', len(nav))
+        if res != 7 or not nav: raise SystemExit('the car could not be placed')
+
+    r = radio_route(g, keys, a, b, via_rif=True, setup=lambda emu, pr, res: P.append(pr), log=lambda *x: None,
+                    position=place if position else None)
     pr = P[0]; ri = pr.ri
     log('route', r['states'], r['summary'], len(r['links']), 'links')
-    ups = ri.rif_start()
+    ups = early['ups'] if position else ri.rif_start()
     log('RIF start-up UpRegs:', len(ups), sorted({hex(fn) for m, a2, fn, ch in ups}))
     first = []
-    for m in [m for m, a2, fn, ch in ups if fn == 0xe and ch == 17]:
+    for m in [m for m, a2, fn, ch in ups if fn == 0xe and ch == 'to_0x34']:
         first += ri.deliver_upreg(m)
     to_rif(ri, first, log, 'first, after UpReg')
     st = ri.deliver_status(r['status'])
@@ -51,7 +94,7 @@ def chain(a, b, log=print):
     req = [m for m, a2, fn, ch in sends if ch == 'to_0x19' and fn == 0x602]
     log('RI requests:', [(hex(fn), ch) for m, a2, fn, ch in sends])
     if not req: raise SystemExit('RI did not ask the map database')
-    mdb = MapDataBase(ri)
+    mdb = early.get('mdb') or MapDataBase(ri)
     if _os.environ.get('GC_DUMP'):
         m = req[-1]; nb = ri.emu.u32(m + 8); log('request', nb, ri.emu.read(ri.emu.u32(m + 4), nb)[0x20:].hex())
     for rnd in range(50):   # RI asks again for the next part of the route after each answer
@@ -82,8 +125,35 @@ def chain(a, b, log=print):
     return r, ri, mdb
 
 
+def drive(a, b, log=print, step_ms=1000):
+    """chain(a, b, position=True), guidance started on the trip, the HMI subscribed to RG's manoeuvre properties,
+    then the car moved along the route (route_locations; the OS clock moves step_ms per position, firing timers).
+    Returns (steps, guidance): steps = [(link id, {function: payload of the last status})]."""
+    r, ri, mdb = chain(a, b, log=log, position=True)
+    gd = Guidance(ri, {0x19: mdb.mdb}); pc = ri.pc
+    gd.start(pc)
+    op, pl = gd.start_guidance(max(ri.trips()))
+    log('StartGuidance:', {7: 'started', 8: 'error'}.get(op, op), pl.hex())
+    if op != 7: raise SystemExit('guidance did not start')
+    first = gd.subscribe()
+    log('properties:', ', '.join(f'{PROPS.get(f, hex(f))} {"ok" if o == 6 else o}' for f, o, p in first))
+    g = pickle.load(open(GRAPH, 'rb')); keys = block_keys(); steps = []
+    for k, rev, loc in route_locations(g, keys, r):
+        n = len(ri.sent)
+        res, nav = pc.set_position(loc)
+        pc.pump([x[1] for x in ri.advance(step_ms)])
+        st = {f: p for f, o, p in gd.statuses(ri.sent[n:]) if o == 6}
+        steps.append((k, st))
+        d = st.get(0x121)   # DistanceToNextManeuver: +0 manoeuvre counter, +4 metres (0xffffffff none)
+        dist = '' if d is None else f'next manoeuvre {int.from_bytes(d[4:8], "little")} m'
+        log(f'  link {k[2]:5d}{" rev" if rev else "    "}: position {"ok" if res == 7 and nav else res}; {dist}',
+            sorted(PROPS.get(f, hex(f)) for f in st if f != 0x121))
+    return steps, gd
+
+
 if __name__ == '__main__':
+    args = [x for x in sys.argv[1:] if x != '--drive']
     a, b = A, B
-    if len(sys.argv) == 3:
-        a, b = (tuple(float(x) for x in v.split(',')) for v in sys.argv[1:3])
-    chain(a, b)
+    if len(args) == 2:
+        a, b = (tuple(float(x) for x in v.split(',')) for v in args)
+    drive(a, b) if '--drive' in sys.argv else chain(a, b)
