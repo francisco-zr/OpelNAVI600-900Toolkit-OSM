@@ -24,7 +24,7 @@ class Converter:
         s.conv = emu.alloc(0x40); obj50 = emu.alloc(0x2000)
         emu.call(0x187b78, s.conv, obj50)
         emu.call(0x187be4, s.conv, 0x22000, ctab, res2, 0, st)
-        s.root_rec = root_rec
+        s.root_rec = root_rec; s.ctab = ctab
         s.blk = emu.alloc(0x10100); s.key = emu.alloc(16); s.st = emu.alloc(8)
     def convert(s, block: bytes, key8: bytes = bytes(8)) -> bytes:
         emu = s.emu

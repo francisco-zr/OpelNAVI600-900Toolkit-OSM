@@ -15,6 +15,13 @@ CARD_SPEEDS = [(100, 110), (50, 80), (40, 70), (30, 50), (20, 40), (13, 25), (5,
 G = pickle.load(open(os.path.join(GEN, 'gen.pkl'), 'rb'))
 links = G['links']; num = G['num']
 BB = (0.47, 40.76, 0.58, 40.85)        # Tortosa town and surroundings
+if os.environ.get('TRIP_BB'): BB = tuple(map(float, os.environ['TRIP_BB'].split(',')))
+elif not any(BB[0] < l['pts'][0][0] < BB[2] and BB[1] < l['pts'][0][1] < BB[3] for l in links):
+    # another area (a chunk of gen_iberia.py): trips in the middle of its links, away from its borders
+    import random as _r
+    _p = sorted(l['pts'][0] for l in _r.Random(0).sample(links, min(len(links), 4000)))
+    _xs = sorted(p[0] for p in _p); _ys = sorted(p[1] for p in _p); _q = lambda v, f: v[int(f * (len(v) - 1))]
+    BB = (_q(_xs, 0.2), _q(_ys, 0.2), _q(_xs, 0.8), _q(_ys, 0.8))
 K32 = 360 / 2 ** 32
 
 

@@ -201,6 +201,10 @@ Sections identified so far (bit of the section mask):
     access-restricted in OSM (pedestrian, `motor_vehicle=private` …), against 5 % of the other links. It
     marks, for example, an ambulance-only hospital access road. Its value is open.
   - Other types seen: `0x10`, `0x17`, `0x19`, `0x1b`, `0x40`, `0x47`, `0x4a`, `0x4c`, `0x4f`, `0x71`, `0x75`.
+  - Types `0x71` and `0x72` name an object in the block's name heap at payload bytes 2–3: a binary time domain
+    (head `13 00`), which the firmware converter reads in `time_counter.cpp`. Type `0x8071` is the same with a
+    4-byte condition after it (`60 00 08 00`, `60 00 31 01`, as in `0x8077`). A rewritten block must move the
+    object with the record: a stale offset makes the converter fail (error `0x800001d4`).
 - **Node records with `n = 3`:** the first pair points at `count` records of
   `(u16 size, u16 type, payload)`, each padded to an even length.
   - Type `0x0f`, **turn geometry:** `u8 arms`, `u8 scale`, then an arms × arms byte matrix (row = incoming arm,
@@ -338,6 +342,42 @@ Sections identified so far (bit of the section mask):
     - `gen_region.py` now derives list 2 from list 3 for every member. It keeps the detail members of kept
       level-1 copies/externals out of the new level-1 network, and renumbers kept list 2 values and the list 3
       of kept level-1 instances.
+- **Level 2 (`nav00001.dat`) over level 1: the same structure one level up.** A level-2 link's list 3 names
+  level-1 links (`u16 number | 0x8000 reversed | 0x2000/0x4000 carriageway`, `u16` index into the level-2
+  block's section 2), in the link's direction.
+  - **Copies list their own part.** Like level-1 instances, a level-2 copy (kind 4) lists the level-1 links
+    of the children of its own level-2 block. A level-2 link along the border of two level-2 blocks' areas
+    has part of its members in the owner and the rest in the copy. A generator must rebuild every instance
+    whose members lie in regenerated main blocks, not only the owner: an untouched copy keeps numbers that
+    now name other links (a motorway listed level-1 links 60 km away).
+  - **At a level-2 node, all member chains meet at one level-1 node.** For every level-2 node in Catalonia
+    (596 of 596), the first or last member of each of its links ends at one level-1 node, at the level-2
+    node's place.
+    - At a grade-separated junction that level-1 node is **not a detail node**: it sits at the junction centre,
+      and the member lists leave the interchange out. At L'Aldea (AP-7 exit, level-2 node 50 of block 278528)
+      the motorway's detail members end 500 m before the level-1 node and start again 560 m after it, and the
+      access road's members end 300 m before it. The radio fills that gap with detail links that are in no
+      member list, as it does between level-1 links.
+    - With generated data that missed this, the radio could not turn from one level-2 link to the next:
+      - at Girona Sud (chains 250–800 m apart) it drove 7 km on to the next exit and came back on secondary
+        roads (+45 % time);
+      - at L'Aldea it drove 3 km away from the motorway and joined it one junction early (4642 s against the
+        card's 3964 s for Tortosa → Tarragona).
+    - `tools/navmap/gen/level2.py` (`junction_alias`) joins the course ends of all level-2 links at a level-2
+      node into one level-1 node. The level-1 links between joined ends (the interchange) are left out of
+      level 1. Tortosa → Tarragona then joins the AP-7 at L'Aldea, like the card (4075 s).
+      - Course ends up to 2.5 km from the level-2 node count: at Girona's AP-7 junction (level-2 node 57 of
+        block 344064) the motorway's chains ended 1.4 km from it.
+      - A level-2 node is stored in each level-2 block that has one of its links, at slightly different
+        places, so positions within 50 m count as one node. A course with gaps counts from its first and to
+        its last real node.
+      - Not joined: ends in another main block, and ends of kept card level-1 links.
+- **Country of a link.** A detail block has its country in a section-0 record 29 (u16 code: Spain
+  `0x1670`, Andorra `0x5c4`; `nav_root.dat` lists 4). A block that holds several countries (Andorra's main
+  and level-2 blocks) has none, and each of its links, except externals, carries a list-0 record 29 instead
+  (payload `c4 05` or `c4 05 00 00`). The search needs it for the link's speeds (see
+  `procnav_emu_README.md`, "Countries"). `gen_region.py` gives new links in such blocks the country of the
+  nearest card link that has one.
 - **Level 1 in a route (radio route list).** A level change is an element with `+4 = 0`: going up, its
   point is (0, 0); coming down, its point is the transition node. Main-road elements report remaining
   distance and time shifted by one element. Over a whole main-road stretch, the radio's time equals the
@@ -358,8 +398,19 @@ Sections identified so far (bit of the section mask):
     from 1, into **section 6**: 4-byte entries, `u16 value, u16 flags`. Bits 9–11 of the value are a
     direction code that matches the geometry: 0 straight, 2 left, 4 U-turn (always on the diagonal),
     6 right. Bit 13 is clear on straight moves. The low 9 bits are a further reference (open).
-  - So complex junctions are **guidance data**: which manoeuvre to announce for each entry and exit of
-    the group. They are not routing restrictions. The radio's avoidance seen at a triangle junction came
+  - **The search reads them too.** The converter gives the node record a pointer at `+6` to the junction
+    (`+2` is the turn-code pointer), and sets bits 30/31 of `+0x18` in the converted record of the links
+    in the junction's arm lists. When the search crosses such a link it marks the new label (bit 25 of label
+    word `+0x10`, read back at `0x2f87a8`). Expanding that label, it reads the junction of the link's far
+    node from the instance that holds the link's slot (`0x186cd0`, at `0x2fa008`). If that node has none,
+    it reports `0x2280001d` and the route ends `8 → 11`.
+    - Seen on a chunked build: an original block kept a junction whose nodes are shared with a generated
+      block (it held a copy of a link the generated block owns). The generated node had no junction, and
+      a trip there failed. On the card both blocks have the junction (each its own section 7 entry).
+    - A `0x21` id with no section 7 entry is dropped by the converter. A card node never has both `0x01`
+      turn codes and a `0x21` junction (1,314 of 1,314); with both, the converter drops the junction.
+  - So complex junctions are mostly **guidance data**: which manoeuvre to announce for each entry and exit
+    of the group. They are not routing restrictions. The radio's avoidance seen at a triangle junction came
     from a conditional ban (`0x8077`), not from this table.
 
 Masks seen in `IBE` (31,239 blocks): `0x7fb` (18,100), `0x57b`, `0x5fb`, `0x77b`
@@ -592,6 +643,16 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
     loaded instance (`0x34f1bc`).
   - An external asks `0x30a01c`, which returns 1 ("take a slot yourself") unless a loaded instance's entry
     has none of the bits `0x1800`, or has `0x800` while the asking link's flag `+0x1c` bit 0 is clear.
+  - In detail (`0x34f41c` loop, over every link of each cluster whose block has bit `0x8000` at +8), the
+    converted link word at +0x14 is `f1 << 16 | f0`. An external (bit `0x2000`, f0 bit 13) with f0 bit 3 set
+    never takes a slot itself. An owner or copy that already holds a slot passes it on again only when f0 bit 3
+    is set. So when one instance gives the owner its slot, the owner does not forward it, and an external that
+    waits for the owner gets a slot only if the first instance lists it too. Seen on a generated Zarautz trip:
+    a kept A-8 link had a copy and an external in two blocks that were not neighbours of each other. The copy
+    gave the owner the slot and the external never got one (`0x22800015`).
+  - The slot's 32-byte item records flags: `0x20000` = the instance that set it up is an external,
+    `0x40000` = that external also has link +0x1c bit 0 (it has list 2). Since an external sets up the slot
+    only when its owner's block is not loaded, `0x40000` marks a level-1 member that leaves the loaded blocks.
   - After loading, every item except item 0 must hold a slot. If one doesn't, `0x34c744` reports
     `0x22800015` and the route ends in state 11.
 - **Consequences for a generator:**
@@ -601,11 +662,31 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
     one block never share a slot. `tools/navmap/gen/gen_region.py` therefore ends with a closure pass that
     rebuilds every group, fixes the flags and detaches duplicates. `tools/navmap/gen/check_groups.py`
     checks a set of files offline.
+  - A detached duplicate must stay off routes: when the route is built, `0x183a14` looks up the owner of
+    each copy or external on it through the owner entry of its list 4 (flags none of `0x1c00`) and reports
+    `0x21800402` (state 9 → 11) if there is none. The generator sets `f1` bits 11–12 on it, which
+    `0x2f6dd8` treats as closed.
 - **An external has one local node, a copy two.** On the card every owner and copy (kinds 0, 4, 6) is named
   by exactly two node arms of its block and every external (kinds 5, 7) by exactly one (no exception in about
   790,000 links). A link of another block whose two ends both lie in a block is stored there as a copy, not as
   an external. All members of an instance group have the owner's class byte (5 exceptions in about 150,000
   groups) and a copy has the owner's length and one-way bits. `check_groups.py` checks all of this.
+- **A copy's nodes hold every link of the node.** On the card each node of a copy (kinds 4/6) has as many
+  arms as the owner's node at that end: 6,834 of 6,834 copy nodes in 66 Tortosa blocks, and no exception in the
+  1,874 blocks `check_groups.py` reads (detail and level 1). The links of the node that the block does not own
+  are there as copies or externals. This matters because the search keeps one label per slot and expands
+  whichever instance of a link holds the slot: when that is a copy whose node lacks a link, the search never
+  takes that link at that node.
+  - Seen on a generated Tortosa trip (3.9 km): the search entered a roundabout through the halo copies of a
+    neighbouring block. The copy's node had no arm for the road joining the roundabout there (its block was not
+    a neighbour of the third block, so no external could be added). The owner in its own block was never
+    expanded (no item at all for its links in any of the five search calls), and the radio drove 3.2 km through
+    the old town instead (689 s against 567 s).
+  - `gen_region.py` therefore places a halo copy only where both its nodes can be completed (a copy at an own
+    node becomes an external), and new OSM roads join the kept card links only at nodes that no outer block
+    stores (an outer block is not rewritten, so its node would miss the new road). On the generated Tortosa set
+    the mismatching copy nodes went from 1,179 to 180 and 6 of 6 sample trips became link-for-link the reference
+    route (one had been 22 % slower). The remaining ones are level-1 instances of the frozen fringe.
 - **Every copy and external must name its owner.** When a route passes a copy or external, `0x183a14`
   looks in its list 4 for the entry naming the owner (none of the bits `0x1c00`) to get the owner's block key.
   Without one it reports `0x21800402` and state 9 ends in state 11. Seen on long emulated trips over
@@ -638,6 +719,19 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
   these members; an external listing copies left out the seed and the route walk failed (state 9 → 6).
 - **Blocks sharing a node are neighbours** (section 3) on the card. If two non-neighbour blocks met at a node,
   neither could hold the other's link there, and the node would be a dead end for the radio.
+- **How the search climbs from detail to level 1** (v2.08). Each per-level search (`0x2f8108`) loads a few
+  blocks around its seed: 4 detail blocks around the start or destination in the trips traced. After the
+  detail search, `0x2f5b74` calls `0x34ce08`, which goes through the reached items (`0x17ba90`). It takes only
+  items with flag `0x40000`, that is level-1 members that leave the loaded blocks through an external (see slots
+  above). For each, it reads the link's list 2 (`0x266e68`) and checks that the parent's main block is in the
+  level-1 search (`0x20b04c`). It then adds a transition (0x1c bytes) to the list that `0x34d7c0` hands to the
+  level-1 search.
+  - If no such item is reached, the list stays empty: level 1 gets no seed from that end (0 relaxations) and
+    the trip ends with no route (state 9 → 6). Short trips that never climb still work.
+  - Seen on generated data at Donostia: the four central blocks had no level-1 member at all (241 own members on
+    the card). Every trip to Donostia station longer than a few km had no route. Cause in the generator: the
+    pruning of dead-end level-1 stubs counted node degrees without the kept and forced level-1 links, so the
+    slip roads into the centre, which met the network only on kept links, were pruned one after the other.
 - External links on the card copy the target's `f0` flags (`0xe000 | f0 & 0x1fff`) and its `f1`, have
   `f3 = 0`, and carry list 2 when the target is a level-1 member.
 

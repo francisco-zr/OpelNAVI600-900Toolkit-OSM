@@ -1,0 +1,106 @@
+"""A small test bench: regenerate a few chunks over a copy of a finished map and run a fixed set of trips.
+
+A full Iberia build takes about 3 hours. Fixes are tried here first, on the chunks where a problem shows, over a
+map where every block is generated (no seams with original blocks, which hide or add faults), then confirmed on a
+full build.
+
+python bench.py init  <bench> <base work>          copy the base run's tree, plan and block moves (gen_iberia.py run)
+python bench.py gen   <bench> <cells> <n> [<n>...]  regenerate those chunks with the current code, in order, and
+                                                    put their files into the bench tree (converter check included)
+python bench.py trips <bench> <trips file> [procs]  run the trips, one process each, and compare with the card
+
+Trips file: one trip per line, `name:lon,lat>name:lon,lat [card resistance]`; `#` starts a comment.
+Chunks regenerated over neighbours built by older code: fine for local faults, so finish with a full build.
+"""
+import sys, os, json, time, shutil, subprocess, pickle, re, ast
+from concurrent.futures import ThreadPoolExecutor
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import gen_iberia
+
+
+def init(bench, base):
+    if os.path.exists(os.path.join(bench, 'tree')): sys.exit(bench + ' already has a tree')
+    os.makedirs(bench, exist_ok=True)
+    shutil.copytree(os.path.join(base, 'tree'), os.path.join(bench, 'tree'))
+    for f in ('plan.json', 'moves.json'): shutil.copyfile(os.path.join(base, f), os.path.join(bench, f))
+    json.dump(dict(base=os.path.abspath(base), at=time.strftime('%Y-%m-%d %H:%M')), open(os.path.join(bench, 'bench.json'), 'w'))
+    print('bench ready:', bench)
+
+
+def gen(bench, celldir, ns):
+    from osm_cells import load_region
+    chunks = {c['n']: c for c in json.load(open(os.path.join(bench, 'plan.json')))}
+    mp_log = os.path.join(bench, 'moves.json'); moves = json.load(open(mp_log))
+    rnw = gen_iberia.tree_rnw(bench); mapdir = os.path.join(bench, 'tree', 'data', 'data', 'map')
+    env = dict(os.environ, OPELNAVI_RNW=rnw, PYTHONHASHSEED='0')
+    def current(name):
+        f, P = name.split(':'); P = int(P)
+        for step in moves: P = step.get('%s:%d' % (f, P), P)
+        return '%s:%d' % (f, P)
+    for n in ns:
+        c = chunks[n]; t0 = time.time()
+        op = os.path.join(bench, 'osm', '%03d.pkl' % n)
+        if not os.path.exists(op):
+            os.makedirs(os.path.dirname(op), exist_ok=True); m = 0.05
+            osm = load_region(celldir, [(b[0] - m, b[1] - m, b[2] + m, b[3] + m) for b in c['boxes']])
+            pickle.dump(osm, open(op, 'wb'), protocol=4); del osm
+        out = os.path.join(bench, 'out', '%03d' % n)
+        if os.path.isdir(out): shutil.rmtree(out)
+        os.makedirs(out)
+        for attempt in range(2):
+            with open(os.path.join(out, 'gen.log'), 'w') as lg:
+                rc = subprocess.call([sys.executable, os.path.join(HERE, 'gen_region.py'), op, out] + [current(x) for x in c['mains']],
+                                     stdout=lg, stderr=subprocess.STDOUT, env=env, preexec_fn=gen_iberia.limit_memory)
+            if rc != 3: break
+        if rc != 0:
+            print('chunk', n, 'failed rc', rc, open(os.path.join(out, 'gen.log')).read().splitlines()[-3:]); continue
+        G = pickle.load(open(os.path.join(out, 'gen.pkl'), 'rb'))
+        moves.append({'%s:%d' % k: v for k, v in G.get('moves', {}).items()}); del G
+        json.dump(moves, open(mp_log + '.tmp', 'w')); os.replace(mp_log + '.tmp', mp_log)
+        for f in os.listdir(out):
+            if f.endswith('.dat'): shutil.copyfile(os.path.join(out, f), os.path.join(rnw, f))
+        if os.path.isdir(os.path.join(out, 'map')):
+            for f in os.listdir(os.path.join(out, 'map')): shutil.copyfile(os.path.join(out, 'map', f), os.path.join(mapdir, f))
+        conv = subprocess.run([sys.executable, os.path.join(HERE, 'conv_gen.py'), out], env=env, capture_output=True, text=True).stdout
+        ok = re.findall(r"\{'ok': \d+[^}]*\}", conv)
+        stats = {k: v for k, v in re.findall(r"^\s+(level-1 links in a one-way pocket left out|duplicate instance detached|level-2 shape point bytes dropped to fit): (\d+)",
+                                             open(os.path.join(out, 'gen.log')).read(), re.M)}
+        print('chunk', n, 'ok in', round(time.time() - t0), 's; converter', ok[-1] if ok else conv.strip().splitlines()[-1:], stats, flush=True)
+
+
+def trips(bench, path, procs=2):
+    rnw = gen_iberia.tree_rnw(bench); rows = []
+    for line in open(path):
+        line = line.split('#')[0].strip()
+        if not line: continue
+        parts = line.split(); rows.append((parts[0], float(parts[1]) if len(parts) > 1 else None))
+    env = dict(os.environ, OPELNAVI_RNW=rnw, PYTHONHASHSEED='0')
+    def one(row):
+        # one process per trip: a failed trip can leave the emulator in a state that breaks the next one
+        p = subprocess.run([sys.executable, os.path.join(HERE, 'ibe_trips.py'), row[0]], env=env, capture_output=True, text=True)
+        m = [l for l in p.stdout.splitlines() if ' -> ' in l]
+        if not m: return row, None, (p.stdout + p.stderr).strip().splitlines()[-1:]
+        try: return row, ast.literal_eval(m[-1][m[-1].index('{'):]), None
+        except Exception as e: return row, None, [repr(e)]
+    t0 = time.time(); res = []
+    with ThreadPoolExecutor(procs) as ex:
+        for row, r, err in ex.map(one, rows): res.append((row, r, err))
+    ok = 0
+    for (trip, card), r, err in res:
+        name = re.sub(r':[-0-9.,]+', '', trip)
+        if r is None or r.get('error'): print(f'{name:45s} ERROR {err or r.get("error")}'); continue
+        rs = (r.get('summary') or {}).get('resistance')
+        if rs is None: print(f'{name:45s} no route   states {r.get("states")}'); continue
+        ok += 1
+        ratio = f'{rs / card:5.2f}x card ({card:.0f})' if card else ''
+        print(f'{name:45s} {rs:6d} s  {(r["summary"].get("elem_length") or 0) / 1000:6.1f} km  {ratio}')
+    print(f'{ok}/{len(res)} trips with a route, {round(time.time() - t0)} s')
+
+
+if __name__ == '__main__':
+    cmd = sys.argv[1]
+    if cmd == 'init': init(sys.argv[2], sys.argv[3])
+    elif cmd == 'gen': gen(sys.argv[2], sys.argv[3], [int(x) for x in sys.argv[4:]])
+    elif cmd == 'trips': trips(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 2)
+    else: sys.exit(__doc__)

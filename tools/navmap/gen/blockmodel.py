@@ -42,6 +42,15 @@ def name_entry(b, v):
     return bytes(b[v:e])
 
 
+def _ref(b, ty, pay):
+    """list-0 payloads that name an object in the name heap, resolved (see the module notes)"""
+    if ty == 0x3c and len(pay) >= 2: return ('NAME', name_entry(b, u16(pay, 0)), pay[2:], u16(pay, 0))
+    if ty == 0x3d and len(pay) >= 4: return ('STR', pay[:2], b[u16(pay, 2):b.index(0, u16(pay, 2)) + 1], pay[4:], u16(pay, 2))
+    if ty & 0x7fff in (0x71, 0x72) and len(pay) >= 4:      # 0x8071: the same with a 4-byte condition after it
+        return ('NREF', pay[:2], name_entry(b, u16(pay, 2)), pay[4:], u16(pay, 2))
+    return pay
+
+
 def parse(b):
     b = bytes(b)
     w0, w1, w2, magic, lon, lat = struct.unpack_from('<4Hii', b, 0)
@@ -87,9 +96,8 @@ def parse(b):
                         if bit == 0:
                             recs = []
                             for ty, pay in tlvs(b, lo, lc):
-                                if ty == 0x3c and len(pay) >= 2: pay = ('NAME', name_entry(b, u16(pay, 0)), pay[2:], u16(pay, 0))
-                                elif ty == 0x3d and len(pay) >= 4: pay = ('STR', pay[:2], b[u16(pay, 2):b.index(0, u16(pay, 2)) + 1], pay[4:], u16(pay, 2))
-                                elif ty in (0x71, 0x72) and len(pay) >= 4: pay = ('NREF', pay[:2], name_entry(b, u16(pay, 2)), pay[4:], u16(pay, 2))
+                                try: pay = _ref(b, ty, pay)
+                                except (IndexError, ValueError): pass          # an offset that names no object
                                 recs.append((ty, pay))
                             L[0] = recs
                         else: L[bit] = b[lo:lo + LIST_SZ[bit] * lc]
@@ -143,7 +151,10 @@ def enc_tlvs(recs, resolve=None):
 def encode(M, size=None, keep_heap=False):
     """Bytes of the block. size: page span to pad to (default: as needed, rounded to 4 KiB).
     keep_heap: write the original name heap back unchanged (for original blocks with small changes)."""
-    h = M['hdr']; mask = h['mask']; bits = [x for x in range(16) if mask >> x & 1]
+    h = M['hdr']; mask = h['mask']
+    for x in (2, 3, 4, 5, 8):          # a section filled in a block that had none (links in an empty block)
+        if M.get(f's{x}'): mask |= 1 << x
+    bits = [x for x in range(16) if mask >> x & 1]
     hk = len(h['hwords']) // 4; toff = 0x1a + 4 * hk
     O = _Out(); O.b += bytes(toff + 4 * len(bits))
     O.b[0x1a:0x1a + 4 * hk] = h['hwords']

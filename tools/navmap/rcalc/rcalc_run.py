@@ -186,10 +186,18 @@ def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links
         emu.write(pr.proc + off, struct.pack('<I', 1))
     # per-country speed profile of the route options (normally sent by the HMI with the job):
     # entries of u16 country + 8 road classes x 2 speeds (u16); four variants at +0/+4/+8/+0xc,
-    # cached index at +0x54, count at +0x56. Filled with the country's default speeds after state 1.
-    ent = emu.alloc(34, struct.pack('<H', 0x1670) + bytes(32))
+    # cached index at +0x54, count at +0x56 (lookup 0x20f584). The search looks it up for the country of
+    # every link (0x20f4e4: block +0x50, or the link's record 0x1d in a block of several countries); a
+    # country without an entry, or with speed 0, stops state 9 with 0x22800001 (0x20fe18). So every country
+    # of the database gets an entry: its default speeds, +4 of its 0x84-byte entry in the country table
+    # (nav_root.dat records 0x16/0x39; for Spain the same 16 bytes state 1 loads at proc+0x6740). With
+    # Spain alone, every trip in Andorra stopped in state 9.
+    cv = pr.r.conv; tb, nc = struct.unpack('<IH', cv.emu.read(cv.ctab, 6))
+    cents = [cv.emu.read(tb + 0x84 * q, 0x84) for q in range(nc)]
+    cents.sort(key=lambda e: struct.unpack_from('<H', e)[0] != 0x1670)       # Spain first, as before
+    ent = emu.alloc(34 * nc, b''.join(e[:2] + bytes(32) for e in cents))
     cfg = pr.proc + 0x2010
-    emu.write(cfg, struct.pack('<IIII', ent, ent, ent, ent)); emu.write(cfg + 0x54, struct.pack('<HH', 0, 1))
+    emu.write(cfg, struct.pack('<IIII', ent, ent, ent, ent)); emu.write(cfg + 0x54, struct.pack('<HH', 0, nc))
     emu.write(pr.proc + 0x1f10 + 0x3d, bytes([fast, short, green]))   # route type shares (%)
     emu.write(emu.u32(pr.proc + 0x1218) + 0x30, b'\x01')   # trace on: state 9 prints the route summary
     from unicorn import UC_HOOK_CODE
@@ -210,7 +218,7 @@ def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links
         nxt = emu.u32(pr.proc + 0x1ce8); err = emu.u32(pr.proc + 0x1d8)
         res['states'].append((state, nxt, err))
         if state == 1:   # the country table at proc+0x6740 is now loaded
-            emu.write(ent + 2, struct.pack('<16H', *emu.read(pr.proc + 0x6740, 16)))
+            for q, e in enumerate(cents): emu.write(ent + 34 * q + 2, struct.pack('<16H', *e[4:0x14]))
         # state 9 ends the run; EMU_FOLLOW=1 (diagnosis) follows the states the radio asks for after it
         if nxt in (0, 11, 12) or nxt == state or state == 9 and not os.environ.get('EMU_FOLLOW'): break
         if stop_after is not None and state == stop_after: break

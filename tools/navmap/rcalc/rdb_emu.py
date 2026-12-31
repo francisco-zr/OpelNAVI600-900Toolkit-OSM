@@ -69,6 +69,9 @@ class RDB:
         emu.write(src + 4, struct.pack('<I', emu.alloc(0x3d18, root[:0x3d18])))
         # The database is a global object (0xfbf9b8) built by a static initialiser.
         emu.call(0x179f2c, 1, 0xffff)
+        # The time-domain cache (global 0x1064818, static initialiser 0x7ed184 → 0x7ed100). State 9 looks up the
+        # time domain of each route link that has one (0x1874bc); without it the lookup dereferences a null pointer.
+        emu.call(0x7ed100, 1, 0xffff)
         s.rdb = rdb = RDB_OBJ
         assert emu.u32(rdb) == RDB_VTABLE
         st = s.st = emu.alloc(16)

@@ -14,7 +14,7 @@ step on a PC before the car.
 | `dec/` | road-block decoders: `rnwdec2.py` (blocks, sections), `nodes.py`, `names.py`, `shapes2.py`, `turns.py` |
 | `route/` | PC routers that reproduce the radio: `card_graph.py` builds the card graph; `routers.py` holds Card (turn costs, U-turns, conditional bans) and OSM; `hier.py` is the level 0–3 hierarchy router |
 | `rcalc/` | the radio's own route calculation run in the emulator (`tools/emu/procnav_emu.py`): `conv.py` (block converter `0x18d6e4`), `rdb_emu.py` (route database cache), `rcalc_run.py` (`radio_route`), `exp_modify.py` (run on modified files), `blockset.py`, `hier_batch.py` and `batch_report.py` (validation batches), `route_probe.py` (why a route list fails: report codes, route walk, labels), `ann.py` (annotated disassembly) |
-| `gen/` | OSM → road blocks: `osm_extract.py`, `gen_region.py` (generator), `gen_fit.sh` (repeats until every block fits), `blockmodel.py` (block ↔ model encoder), `blockio.py`, `fringe.py` (joins regenerated and original blocks), `conv_gen.py` (firmware converter on generated blocks), `gen_route_test.py` (emulated radio against a reference router), `check_groups.py` (offline check of list-4 instance groups) |
+| `gen/` | OSM → road blocks: `osm_extract.py`, `osm_cells.py` (splits country extracts into 0.5° cells), `gen_region.py` (generator), `gen_iberia.py` (the whole region, chunk by chunk), `gen_fit.sh` (repeats until every block fits), `blockmodel.py` (block ↔ model encoder), `blockio.py`, `fringe.py` (joins regenerated and original blocks), `conv_gen.py` (firmware converter on generated blocks), `gen_route_test.py` (emulated radio against a reference router), `check_groups.py` (offline check of list-4 instance groups) |
 
 Format notes: `tools/docs/sd_map_format.md`. Emulator notes: `tools/docs/procnav_emu_README.md`.
 
@@ -41,6 +41,72 @@ python3 gen_long_test.py out/rnw_v7       # 6 long trips from navpaths.ORIGIN, o
 NOHALO=1 python3 gen_region.py ...        # without block halos (diagnosis)
 python3 ../rcalc/route_probe.py out/rnw_v7 LON,LAT_LON,LAT --labels   # why a route list fails
 ```
+
+### The whole region
+
+`gen_iberia.py` generates every main block of the IBE region, in chunks of about 300 detail blocks along a
+Hilbert curve, each chunk on top of the ones before. It works on a copy of the card's road files and display map
+(`WORK/tree`, used through `OPELNAVI_RNW`), so gen_region.py takes the blocks around a chunk as earlier chunks
+left them. After each chunk it copies the chunk's files into the tree, logs the blocks relink.py moved (the
+plan names main blocks by their place on the card, `WORK/moves.json` translates them), runs conv_gen.py and
+check_groups.py, and runs a few emulated trips on a snapshot of the tree while the next chunk runs.
+
+```bash
+python3 osm_cells.py $OPELNAVI_DATA/work/cells spain-latest.osm.pbf portugal-latest.osm.pbf \
+    andorra-latest.osm.pbf gibraltar-latest.osm.pbf                 # about 4 min, 4 GB
+python3 osm_cells.py $OPELNAVI_DATA/work/cells --add canary-islands-latest.osm.pbf   # Geofabrik: africa/
+python3 gen_iberia.py plan $OPELNAVI_DATA/work/ibe 300             # 2056 main blocks -> 105 chunks
+python3 gen_iberia.py run $OPELNAVI_DATA/work/ibe $OPELNAVI_DATA/work/cells   # resumes; one runner at a time
+python3 gen_iberia.py status $OPELNAVI_DATA/work/ibe
+```
+
+The state is kept by main block; failed chunks run again each time the runner starts. A chunk takes 1–4 minutes
+(gen_region.py retries budgets in-process instead of exiting with rc 3) and up to about 4 GB (`GEN_MEM_GB`
+caps it). `VAL_TRIPS` / `VAL_PROCS` set the sample trips per chunk.
+
+Problems that only showed at this scale, and how they are handled:
+- blocks without links have no section 5: the model reads them as empty, and `encode` sets a section's mask
+  bit when the generator fills it;
+- a block holds at most 1023 links (10-bit link numbers): main blocks over 1000 instances get fewer level-1
+  links, and a detail block over 1023 gets a lower own-link cap (`caps.json`) and is generated again;
+- a cell is given to a block only if the whole cell lies in the block's coordinate range (small blocks in
+  dense towns are about 600 m across), so every node is storable;
+- list 0 type `0x8071` (time domain with a condition) names an object in the name heap like `0x71`; kept card
+  links lose their time-domain records in regenerated blocks (a stale offset stops the firmware converter in
+  `time_counter.cpp`).
+- level-2 links (`nav00001.dat`): copies (kind 4) are rebuilt as well as owners, since each lists the
+  members in its own level-2 block's area (an untouched copy named level-1 links 60 km away). A course is
+  retried with wider ends and a wider corridor. A link with no course drops its members in our blocks instead
+  of keeping stale numbers;
+- all member chains at a level-2 node end at one level-1 node (`level2.junction_alias`, see
+  `docs/sd_map_format.md`). Without this the radio left motorways one junction late (Girona Sud) or joined
+  them one junction early (L'Aldea);
+- level 1 must be strongly connected: the radio searches it from both ends and does not drop back to detail, so
+  a level-1 node that cannot be reached from the rest of level 1 (or cannot reach it) ends the search with no
+  route (state 9 → 6, no speed lookups at all). One-way pockets came from one-way streets whose way back is not
+  level 1 (Valencia: Colón/Xàtiva; every trip to Valencia-Nord failed on the full v5 map). Level-1 links whose
+  nodes do not both reach, and are reached from, the chunk's outer border are left out (`L1_POCKETS=0` keeps
+  them); links of level-2 courses and kept card links stay;
+- a level-2 block that outgrows `MAXUSED_L2` (our level-1 courses list more members than the card's) loses
+  every other shape point (list 5) of its links with the most, until it fits; shape points carry no cost
+  (Iberia: `nav00001:524288`, shared by many chunks, went 108 bytes over);
+- a main block may end up to `MAXUSED_L2` (the card's largest block) at writing: it passes each round below
+  `MAXUSED` and then grows a little as instance groups are closed, which the size retry (detail budgets) cannot
+  undo (chunk 61: `0xe15c`);
+- a duplicate instance left without list 4 gets `f1` bits 11–12, so the search never takes it: a copy or external
+  with no owner entry stops a route in state 9 (`0x183a14` reports `0x21800402`). `gen/fix_orphans.py` patches
+  trees built before this;
+- in blocks of several countries (Andorra, the borders) every new link gets a list-0 country record 29,
+  as on the card; without it the radio's route stopped in state 9 (`0x21800116`);
+- a level-1 link whose end lies beyond its main block's coordinate range (more than 32767 units from the
+  centre) goes to another main block of its members, or is left out of level 1 (one in all Iberia);
+- kept level-1 links end at the kept detail node nearest the card's level-1 node, and kept level-1 instances
+  attach to any level-1 node at that place (fewer copy-node mismatches at chunk seams);
+- seams with card blocks: a card node with a complex junction (node record `0x21`, section 7) that our
+  side of the seam lacks can stop a route with `0x2280001d` (search state 8 → 11, `0x186cd0` reads node
+  `+6` = 0). This only happens between generated and original blocks, so it goes away once the region is
+  fully generated. Generated blocks write no section 7, and the converter drops `0x21` records without it.
+  `CX_NODES=1` is an experiment and is off.
 
 `gen_fit.sh` sets `PYTHONHASHSEED=0`, so the same input gives byte-identical blocks. One emulated route takes 1–3
 minutes and about 1.5 GB of memory; `gen_route_test.py` runs as many processes as free memory allows

@@ -19,7 +19,10 @@ from rnwdec2 import all_blocks, blocks_of, D
 
 gen = sys.argv[1] if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else None
 card = g.Card()
-base = ['nav29317.dat', 'nav29367.dat', 'nav29090.dat']
+base = ['nav29317.dat', 'nav29367.dat', 'nav29090.dat']   # Tortosa test area; a generated set: its own files
+if gen and os.path.exists(os.path.join(gen, 'gen.pkl')):
+    import pickle
+    base = sorted({f for f, P in pickle.load(open(os.path.join(gen, 'gen.pkl'), 'rb'))['inset']})
 files = set(base)
 for f in base:
     dd, hs = all_blocks(f)
@@ -88,6 +91,22 @@ for g_ in groups.values():
         if l[0] & 0xff != o[0] & 0xff: bad['group member with another class than its owner'] += 1; ex['class'].append((x, own[0]))
         if kind in (4, 6) and l[2] != o[2]: bad['copy with another length than its owner'] += 1; ex['length'].append((x, own[0]))
         if kind in (4, 6) and l[1] & 0x30 != o[1] & 0x30: bad['copy with other one-way bits than its owner'] += 1; ex['oneway'].append((x, own[0]))
+# a copy's node has as many arms as its owner's node at that end (6,834 of 6,834 copy nodes around Tortosa): the
+# search expands whichever instance holds the link's slot, so an arm missing at a copy node is a road it never takes
+for g_ in groups.values():
+    own = [x for x in g_ if models[x[0]]['s5'][x[1] - 1][0] >> 13 == 0]
+    if len(own) != 1: continue
+    O = models[own[0][0]]; ok_ = own[0][1]
+    oarms = {fl & 0x8000: len(O['s4'][i][4] or []) for i, r in enumerate(O['s4']) for fl in (r[4] or []) if fl & 0x3ff == ok_ and not fl & 0x400}
+    for x in g_:
+        M = models[x[0]]
+        if M['s5'][x[1] - 1][0] >> 13 not in (4, 6): continue
+        for i, r in enumerate(M['s4']):
+            for fl in r[4] or []:
+                if fl & 0x3ff == x[1] and fl & 0xc00 != 0xc00 and (fl & 0x8000) in oarms:
+                    n, no = len(r[4]), oarms[fl & 0x8000]
+                    if n < no: bad['copy node with fewer arms than the owner node'] += 1; ex['copy node fewer'].append((x, i, n, no))
+                    elif n > no: bad['copy node with more arms than the owner node'] += 1; ex['copy node more'].append((x, i, n, no))
 for b, M in models.items():
     arms = collections.Counter(x & 0x3ff for r in M['s4'] for x in (r[4] or []) if x & 0xc00 == 0xc00)
     for k, n in arms.items():
@@ -136,4 +155,11 @@ print('level-1 parents', dict(l23))
 print('blocks', len(models), dict(bad))
 byblk = collections.Counter(x[0] for x in ex['unnamed'])
 print('unnamed by block (top):', byblk.most_common(12))
-for kname, v in ex.items(): print(kname, v[:4])
+for kname, v in ex.items(): print(kname, v[:4] if not kname.startswith('copy node') else v[:40])
+for kname in ('copy node fewer', 'copy node more'):
+    if ex.get(kname): print(kname, 'by level:', dict(collections.Counter('level 1' if models[x[0][0]].get('s2') else 'detail' for x in ex[kname])))
+if gen and os.path.exists(os.path.join(gen, 'gen.pkl')):
+    _G = pickle.load(open(os.path.join(gen, 'gen.pkl'), 'rb')); _mv = _G.get('moves') or {}
+    _ins = {(f, _mv.get((f, P), P)) for f, P in list(_G['inset']) + list(_G['mains'])}
+    for kname in ('copy node fewer', 'copy node more'):
+        if ex.get(kname): print(kname, 'copy block regenerated:', dict(collections.Counter(x[0][0] in _ins for x in ex[kname])))

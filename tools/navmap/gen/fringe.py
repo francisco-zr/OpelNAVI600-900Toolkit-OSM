@@ -54,7 +54,7 @@ def collect(card, R, extra=None):
                 except Exception: pass
     keep = collections.defaultdict(dict); refs = []
     for ob, M in outer.items():
-        for k, l in enumerate(M['s5'], 1):
+        for k, l in enumerate(M.get('s5', []), 1):   # a block without links has no section 5
             for j, (t, ni) in enumerate(entries(l[5])):
                 rb = nb(M, ni)
                 if rb in R:
@@ -95,3 +95,16 @@ def seg_dist(p, a, b):
 
 def poly_dist(p, pts):
     return min(seg_dist(p, a, b) for a, b in zip(pts, pts[1:])) if len(pts) > 1 else 1e9
+
+
+def poly_dist_many(P, pts):
+    """[poly_dist(p, pts) for p in P], with numpy (same formulas)"""
+    import numpy as np
+    if len(pts) < 2: return [1e9] * len(P)
+    P = np.asarray(P, float); G = np.asarray(pts, float); K = 111319.5
+    k = np.cos(np.radians(P[:, 1])) * K
+    ax, ay = G[None, :-1, 0] * k[:, None], G[None, :-1, 1] * K; bx, by = G[None, 1:, 0] * k[:, None], G[None, 1:, 1] * K
+    px, py = (P[:, 0] * k)[:, None], (P[:, 1] * K)[:, None]
+    dx, dy = bx - ax, by - ay; L2 = dx * dx + dy * dy
+    t = np.where(L2 == 0, 0.0, np.clip(((px - ax) * dx + (py - ay) * dy) / np.where(L2 == 0, 1.0, L2), 0, 1))
+    return np.hypot(px - ax - t * dx, py - ay - t * dy).min(1).tolist()

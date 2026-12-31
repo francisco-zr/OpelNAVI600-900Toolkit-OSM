@@ -65,6 +65,10 @@ Function bounds come from `.eh_frame`, which covers 57,304 functions (84 % of
 | `0x185848`, `0x1859d4` | copy default speed pairs into the profile; speed of one link by class and urban flag |
 | `0x181bac` | position of a link number in a node's arm list |
 | `0x179f2c`, `0x17e0c0` | static initialiser of the route database cache (`RCalcDatabase`, global at `0xfbf9b8`) and its init |
+| `0x7ed100` | static initialiser of the time-domain cache (global at `0x1064818`, `.ctors` entry `0x7ed184`) |
+| `0x1874bc` | looks up a link's time domain (text at `heap + 2·n`) in that cache and checks it against the trip times |
+| `0x34f360` | gives the loaded links their slots (one item per physical link); `0x34f1bc` passes a slot through list 4, `0x30a01c` decides whether an external takes one itself, `0x34c744` checks that every item has one (`0x22800015`) |
+| `0x34ce08` | builds the detail → level-1 transitions from the reached items with flag `0x40000` (level-1 members leaving the loaded blocks); `0x34d7c0` hands them to the level-1 search |
 | `0x181364` | get a road block from the cache by its 8-byte key; on a miss loads it via `0x180668` and inserts it with vtable slot 28 (`0x1816b0`) |
 | `0x217ae8`, `0x2193e4` | route process constructor (object of 0x67a8 bytes) and its thread init (member allocations) |
 | `0x3262e0` | route process state machine; state at `+0x1ce8`, handlers in the table at `0xbf1a74` |
@@ -104,7 +108,12 @@ from the table, `+0x30` zero fill.
 `tools/navmap/rcalc/rcalc_run.py` runs the radio's own route process on a
 PC, from a start and a destination link to the finished route list:
 
-1. The route database cache is built with the firmware's static initialiser. Road blocks are loaded
+1. The route database cache is built with the firmware's static initialiser. The time-domain cache is
+   built by its own static initialiser too (`0x7ed100`): state 9 looks up the time domain of every route link
+   that has one (types `0x71`/`0x72`, for example on some level-2 links), and without the cache that lookup
+   dereferences a null pointer. The emulator does not run the other 535 `.ctors` entries. The trip times
+   (`+0x1c80` departure, `+0x1c88` arrival, 64-bit) are left at 0, as the process constructor sets them.
+   Road blocks are loaded
    on demand: the loader `0x180668` is replaced by Python, which converts the block with the
    firmware's converter (`0x18d6e4`) and inserts it through the cache's own insert method.
 2. The route process object is built with its constructor and the member allocations of its thread
@@ -232,6 +241,27 @@ round the same city block, with the same link lengths and turn costs in a differ
   - It is the radio's own code. Whether its map matching ever places the car on such a link has not
     been checked, so it is a point to watch in the car test.
   - Test trips should not start or end on these links.
+
+## Countries (Andorra, Portugal, Gibraltar)
+
+- **Country of a link.** The search reads it with `0x181d58`.
+  - First it takes the converted block's `+0x50`. The converter (`0x18d930`) sets it from a type-`0x1d`
+    record of the raw block, or else from the record set given as its third argument (the loader passes
+    request `+0x18`; the emulator passes 0).
+  - Detail blocks have one country (Spain `0x1670`, Andorra `0x5c4`). Main and level-2 blocks that hold
+    more than one have 0 there. Their own links and copies then carry a list-0 record 29 (`0x1d`) with
+    the country. Externals carry none, and the search reports `0x21800116` for them, which is harmless.
+- **Speed profile.** With the country, the search looks up the job's per-country speed profile
+  (`proc+0x2010`, lookup `0x20f584`, used by `0x210048` and `0x20fe18`).
+  - A country without an entry, or with speed 0 there, stops state 9 with `0x22800001` (report at
+    `0x20ff04`). A trip from Lisbon crashed on a null pointer instead.
+  - The emulator used to give the profile one entry, Spain. Every trip in Andorra, to Gibraltar or in
+    Portugal then failed, also with the original map.
+  - Now every country of the country table gets an entry with its own default speeds (`+4` of its
+    0x84-byte entry; the four IBE countries have the same speeds, and only Gibraltar's limits differ).
+  - The radio's route elements on the 22 stored validation trips stay byte for byte as before.
+- **End points.** Places must not snap to junction-internal links (`f1` bit 1, see above). `ibe_trips.py`
+  skips them. La Seu d'Urgell's town hall had snapped to one, and every trip ending there found no route.
 
 ## Unicorn pitfall: hooks and delay slots
 
