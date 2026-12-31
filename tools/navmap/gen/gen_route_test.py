@@ -10,6 +10,7 @@ import math, os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.
 import sys, os, re, json, math, pickle, random, heapq, collections, struct
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen_region import heading, metres, LEN_UNIT
+import radio_settings
 GEN = sys.argv[1]
 CARD_SPEEDS = [(100, 110), (50, 80), (40, 70), (30, 50), (20, 40), (13, 25), (5, 10), (5, 10)]
 G = pickle.load(open(os.path.join(GEN, 'gen.pkl'), 'rb'))
@@ -30,9 +31,10 @@ def speed(l):
     return CARD_SPEEDS[l['f0'] & 7][0 if l['f1'] & 0x40 else 1]
 
 
-def uturn(l):
-    c = l['f0'] & 7; urban = l['f1'] & 0x40
-    return (100 if c < 3 else 120) if urban else (90 if c < 3 else 100)
+UTURN = radio_settings.uturn_table()
+
+
+def uturn(l): return radio_settings.uturn_cost(l['f0'], l['f1'], UTURN)
 
 
 BANS = {n: set(v) for n, v in G.get('bans', {}).items()}   # node -> {(link in, end, link out, end)} written as 0x77

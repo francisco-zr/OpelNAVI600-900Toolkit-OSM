@@ -30,6 +30,8 @@ DATA = os.environ.get('OPELNAVI_DATA') or _default_data()
 CARD = os.environ.get('OPELNAVI_CARD', 'navi900-2020')
 RNW = os.environ.get('OPELNAVI_RNW') or os.path.join(DATA, 'unpacked', CARD, 'cryptnav/data/data/rnw/CCP/IBE')
 ELF = os.environ.get('OPELNAVI_ELF') or os.path.join(DATA, 'firmware/elf/ProcNav.elf')
+# the radio's registry (route calculation settings, APP_CONFIG/RCCOMP), from the firmware update ISO
+REGISTRY = os.environ.get('OPELNAVI_REGISTRY') or os.path.join(DATA, 'firmware/iso/dnl/bin/system/adit/g__eeu10/registries.uli')
 OSM = os.path.join(DATA, 'osm')
 WORK = os.environ.get('OPELNAVI_WORK') or os.path.join(DATA, 'work')
 ROUTE_OUT = os.path.join(WORK, 'route')        # card graph, turn matrices, OSM graph json

@@ -263,6 +263,53 @@ round the same city block, with the same link lengths and turn costs in a differ
 - **End points.** Places must not snap to junction-internal links (`f1` bit 1, see above). `ibe_trips.py`
   skips them. La Seu d'Urgell's town hall had snapped to one, and every trip ending there found no route.
 
+## Time restrictions and the radio's settings (registry)
+
+- **Trip times.** `proc+0x1c80` (departure) and `+0x1c88` (arrival = departure + `0x178ebc(…)`) are 64-bit
+  Unix seconds (`0x7ee730` turns them into a `struct tm`, epoch 1970). The emulator leaves both at 0
+  (Thursday 1-1-1970 00:00).
+- **Time-dependent restrictions are not applied by default.** Every restriction check goes through `0x187664`.
+  When the restriction depends on the time (bits `& 7` from `0x187304`), a flag decides:
+  - 1 = ignore it;
+  - 2 = always apply it;
+  - 0 = evaluate the time domain against the trip times (`0x1875e0` finds the text, `0x1874bc` evaluates it).
+
+  The search takes the flag from `0x186d00(route options = proc+0x1f10)`: 1 unless options `+0xf4` is 1, then
+  2 if byte `+0xf9` is 2, else 0. Options `+0xf4` is "avoid regular administrative closures". The HMI sends
+  it with the job, and `0x31b6b4` sets it (with `+0xf9 = 1`) when the setting `FORCE_AVOIDREGULARADMINCLOSURES`
+  is on. In the radio's registry that setting is 0, and so is `FORCE_AVOIDSEASONALCLOSURES`. On Valladolid →
+  Burgos (card) all 8,663 checks passed flag 1 and no time domain was evaluated. So the trip times only matter
+  if the HMI asks for the closures to be avoided.
+- **Route calculation settings.** The processing thread's init method starts by loading its settings
+  (`0x2193f8` → `0x218a18`). This fills the config objects at `proc+0x42c0` and `+0x43d4` from the registry
+  key `HKLM\SOFTWARE\BLAUPUNKT\PROCESS\NAVAPP\NAVI\APP_CONFIG\RCCOMP\…`, through `0x215358` →
+  `0x3e00` (OS registry read). There are 106 values, among them:
+  - U-turn resistances per road class (normal, complex, urban);
+  - glue-area punishments (distance, fuel, time, per level);
+  - route resolution per level;
+  - the `ROSA` avoid options;
+  - `TIME_ARRIVAL_BASE_SUPPLEMENT`;
+  - `VGSTACK_MEMORY_SIZE`.
+
+  The values are in `registries.uli` of the update ISO (`dnl/bin/system/adit/g__eeu10` and `g_mpeu10`, which
+  are identical here).
+  - Before, the emulator did not run this step and kept the constructors' defaults, which differ in about 60
+    values. For example, the U-turn resistance was 100/120/90 by class in the defaults and is 180 for every class
+    in the registry (complex U-turns: 100).
+  - Now `rcalc_run.Process` runs `0x218a18`, with `0x3e00` answered from the registry (`route/radio_settings.py`,
+    file `navpaths.REGISTRY`, override `OPELNAVI_REGISTRY`). `EMU_REGISTRY=0` keeps the defaults. The PC routers
+    take the U-turn table from the same place (`radio_settings.uturn_table()`, `route/uturn_tab.py` →
+    `uturn.pkl`, `gen_route_test.py`).
+  - Effect on the 39 validation trips of the original map:
+    - 1 route changes (`batch_long2 random 2 (12.6 km)`: 156 elements instead of 171). With the 180 s U-turn
+      it is now the hierarchy router's route.
+    - The 17 Tortosa trips and the others keep their cost.
+    - The stored routes were recomputed with the registry (old ones in `work/emu/out_defaults`). Hierarchy
+      router: 38 identical + 1 exact tie, as before. Emulator regression on the 22 trips with a stored path:
+      22/22 byte-identical.
+  - Generated Tortosa map (`gen_route_test.py rnw_v7 21 2`): 19 trips finish; radio time = reference time on
+    all 19 (18 same path, 1 exact tie). The other 2 have no route on either side.
+
 ## Unicorn pitfall: hooks and delay slots
 
 Unicorn 2.1.4 mis-executes some **branch-likely** instructions (`beql`, `bnel`) when a hook is set:

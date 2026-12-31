@@ -35,6 +35,9 @@ running the radio's route calculation in an emulator, and generating road data f
   `EMU_ALLOW_MEM_HOOKS=1`, for diagnosis only).
 - One full route takes 1–3 minutes and about 1.5 GB of RAM. Run small batches (a handful of trips) and use a
   process pool sized to the memory.
+- The emulated process loads the radio's route settings from `registries.uli` of the update ISO
+  (`route/radio_settings.py`, `navpaths.REGISTRY`): U-turn 180 s, glue-area punishments, resolution per level.
+  The PC routers use the same values. `EMU_REGISTRY=0` gives the old constructor defaults (diagnosis only).
 - A good route ends in states `(1,5) (5,8) (8,9) (9,9)`. `8 → 11` with status `0x22800015` means a link got no
   slot: check the list-4 instance groups (`tools/navmap/gen/check_groups.py`). Report function: `0x17a1cc(status,
   code)`. `0x21800151` and `0x22000342` also appear with the original map and are harmless.

@@ -11,6 +11,7 @@ from fakes import Fakes
 from ann import s_at, raw
 from rnwdec2 import all_blocks
 from route_list import route_chain
+import radio_settings
 
 GRAPH = os.path.join(navpaths.ROUTE_OUT, 'card_graph.pkl')
 FILES = ('nav29317.dat', 'nav29367.dat', 'nav29090.dat')
@@ -115,6 +116,22 @@ class Process:
         for fn, off in ((0x20dd14, 0x6794), (0x31d874, 0x1c70), (0x30a9b8, 0x4474), (0x2edb68, 0x668c), (0x2a0588, 0x6728)):
             emu.call(fn, s.proc + off, st)
             if emu.u32(st): raise EmuError(f'init {fn:#x}: status {emu.u32(st):#x}')
+        # The init method starts by loading the route calculation settings from the registry (0x2193f8 ->
+        # 0x218a18: the config objects at +0x42c0 and +0x43d4, read through 0x215358 -> 0x3e00): U-turn
+        # resistances, glue-area punishments, route resolution per level, ROSA options... Without it the
+        # constructors' defaults stay, which differ in about 60 values (U-turn resistance 100/120/90 instead of
+        # 180, for one). 0x3e00 is the OS registry read: answered from the radio's registries.uli.
+        # EMU_REGISTRY=0 keeps the constructors' defaults (the emulator before this step).
+        reg = radio_settings.registry()
+        if reg is not None:
+            s.reg_missing = []
+            def _regread(e):
+                sec, key = s_at(e.arg(1)) or '', s_at(e.arg(2)) or ''
+                v = radio_settings.value(reg, sec, key)
+                if v is None: s.reg_missing.append((sec, key)); return 0
+                emu.write(e.arg(3), struct.pack('<I', v)); return 1
+            emu.stub(0x3e00, _regread); emu.stub(0x216570, ret=0)   # registry read; 'value missing' log
+            emu.call(0x218a18, s.proc)
 
     def _print_str(s, emu):
         t = s_at(emu.arg(1))
