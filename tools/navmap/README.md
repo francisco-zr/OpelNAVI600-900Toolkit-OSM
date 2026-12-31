@@ -108,8 +108,8 @@ Problems that only showed at this scale, and how they are handled:
   fully generated. Generated blocks write no section 7, and the converter drops `0x21` records without it.
   `CX_NODES=1` is an experiment and is off.
 
-`gen_fit.sh` sets `PYTHONHASHSEED=0`, so the same input gives byte-identical blocks. One emulated route takes 1–3
-minutes and about 1.5 GB of memory; `gen_route_test.py` runs as many processes as free memory allows
+`gen_fit.sh` sets `PYTHONHASHSEED=0`, so the same input gives byte-identical blocks. One emulated route takes 5–20
+s and about 1.5 GB of memory; `gen_route_test.py` runs as many processes as free memory allows
 (`navpaths.emu_procs()`, override with `EMU_PROCS`).
 
 ## Status (2026-12-30)

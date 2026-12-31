@@ -210,7 +210,8 @@ The detail blocks were:
 - some of their neighbours;
 - a second ring added by `0x30f554`.
 
-Running only states 1 and 5 takes about 16 s, against about 3 minutes for the whole calculation. It
+Running only states 1 and 5 took about 16 s, against about 3 minutes for the whole calculation (before the fake
+objects shared one code hook; a whole route now takes 5–20 s). It
 gives the radio's own selection.
 
 What this means for the route:
@@ -309,6 +310,125 @@ round the same city block, with the same link lengths and turn costs in a differ
       22/22 byte-identical.
   - Generated Tortosa map (`gen_route_test.py rnw_v7 21 2`): 19 trips finish; radio time = reference time on
     all 19 (18 same path, 1 exact tie). The other 2 have no route on either side.
+
+## After the route: status, route list hand-over, guidance
+
+- **Status properties.** The thread's init method makes two status properties (`0x218080`):
+  - RouteStatus (FI function `0x903`, built by `0x326ec0`) at `proc+0x679c`;
+  - ProcessStatus (`0x902`, built by `0x32702c`) at `proc+0x67a0`.
+
+  States 1–11 update them: RouteStatus through `0x217190` → `0x327a70`, ProcessStatus through `0x327158` /
+  `0x327528`. An update copies the new value to property `+0x3c` and calls `0x7dd020`, which notifies the
+  registered clients in other threads. The emulator used to stub the senders. Now it makes the properties
+  (`0x7dbe60`, the framework registration, and `0x7dd020` are stubbed) and keeps every update in
+  `radio_route(...)['status']`. `EMU_PROPS=0` gives the old stubs. Routes do not change (regression 22/22).
+- **Route list hand-over.** State 9 runs twice:
+  - the first call computes the route;
+  - the second (state 9 → 0) builds the final RouteStatus.
+
+  `0x327a70` stores the route list in the shared memory pool (pool `+0xd0`, vtable `+0x70`). The handle goes into
+  the status at `+0x84`, e.g. `0x27`. The radio then checks the route list's flag `+0x48` bit 3, "has decision
+  points". Without it, the radio prints `found route contains NO DP for guidance` and signals an event
+  (`0x7e11f4`). `gen/ibe_trips.py` reports this as `guidance_dp`, and `bench.py` flags it.
+- **What happens next in the radio** (not emulated yet):
+  1. The route-calculation master thread receives RouteStatus (`0x33afb0` → `0x33ad64` → `0x33a114`). It
+     fetches the route list memory object by that handle and stores it in the trip handle database
+     (`s32MergeAndStoreNewRouteList` `0x339c40` → `s32StoreRouteListInTHDB` `0x22c41c`).
+  2. The route-info thread reacts to the same status (`s32OnRCalc_RouteStatus_Status` `0x27819c`).
+  3. The route-info worker (`rc_ri_thread`, `vCreateRouteInfoListSets` `0x1a04f0`, per route handle
+     `0x1a003c`) builds the route info database: crossroads, names, signposts, simple instructions (registry
+     `APP_CONFIG/RCCOMP/RIDB`).
+  4. Guidance (`components/guidance/Worker`) makes the manoeuvres, and `guidance/Acoustic` the voice.
+  5. Crossroads are merged from neighbouring clusters through the map database (`mdbcomp`, `u16MdbReadCluster`).
+- **TMC** is a separate component (`dapi/tmc`, tables in `data/data/tmc/`). It is not emulated.
+
+### The route interface thread (RIF) in the emulator (`rcalc/ri_emu.py`, work in progress)
+
+- `ri_emu.RouteInfo(pr)` makes the RIF thread (`rc_rif_tclThread`, `0x1a7c50` / init `0x1a8d4c`) and the RI worker
+  (`rc_ri_tclThread`, `0x193d84` / init `0x1a0ad4`) next to the route process, with the OS parts replaced. Both get
+  the trip handle database (THDB) at `0xfb7530`, a global that the application passes to both constructors
+  (RIF: RouteInterface `rif+0x84c`, field `+0x34`; RI: `ri+0x624`). The RouteInterface also holds the map
+  database (`+0x38`, `0xfbf9b8`).
+- **Message map.** RIF dispatches CCA messages through a table that the static initialiser `0x1a125c` builds at
+  `0xfc0198`: 16-byte entries `(u16 app, u16 service, u16 function, u16 opcode, handler)`. RCFI is service
+  `0x2c` (`0x2c0045`). Function ids (names from the `0x216798` switch): `5` CreateTrip (`0x27f2ec`), `6` GetTrip,
+  `7` KillTrip, `0xa` StartRouteCalculation (`0x27ec44`, master part `0x3408fc`), `0xb` Stop, `0xe`
+  RouteInfoStatus, `0xf` GetAvailableRouteInfo, `0x10` GetRouteInfo (`0x27dbcc`), `0x903` RouteStatus
+  (`0x27819c`, opcode 6 = status), `0x902` ProcessStatus, `0x911` SetCalculationJobAndActivateRoute, ...
+  Service `0x1f` function `0x105` is the guidance status (`s32OnRG_GuidanceStatus_Status`). RTTI names are
+  available: the typeinfo pointer is at `vtable - 4`, its name at `typeinfo + 4`.
+- **AMT messages.** A message object holds data pointer `+4`, size `+8` and a shared-memory handle `+0xc`.
+  `0x7b84` allocates it with `0x7c8f28(handle, size, kind)` and maps it with `0x7c8b20`. Kind 2 is the OS
+  message pool and kind 1 the process heap. Turning kind 2 into kind 1 (a stub that changes `a2` and lets the
+  original code run) is enough for the firmware to build, serialize and read messages: FI object → message
+  `0x875fd4(msg, obj, version)`, message → object `0x875f20(msg, obj, version)`. FI vtables: slot 4 = Write,
+  slot 5 = Read.
+- **CreateTrip** (`rcfi_tclMsgCreateTripMethodStart`, `0x27ae88`): `+8` "use the car position" flag, `+0xc`
+  start `fi_tcl_LocationDescription`, `+0x20` speed profiles, `+0x34` user profiles, `+0x54` vector of
+  `fi_tcl_TripSegment` (destinations), `+0x64` vector of `fi_tcl_RouteDefinition` (one per route handle, route
+  options per segment). The handler takes a free trip number (counting down from 10: the first trip is 10),
+  adds the trip (`s32AddTripHandle` `0x22bba8`), and runs the FI → THDB visitor (`0x279834` / `0x29c074`). The
+  visitor adds the trip segments (`s32AddTripSegment` `0x22e918`), the route handles (numbers from the global
+  counter `0xfc0c68`, the first is 1; entries of 0xbcc bytes) and stores the raw message as the trip definition
+  (`0x22833c`). `s32StartRCalc` (`0x331774`) later builds the route worker's job from that stored message.
+- **Locations.** A `LocationDescription` is a list of 24-byte criteria. A location is a criterion of data type
+  `0x15` (`+0x10`) whose binary container (`+0x14`) holds a serialized `fi_tcl_NavLocationBinContainer`:
+  container type 2, then `fi_tcl_NavLocationDesc` type 1 → `fi_tcl_NavLocationDataDesc` (0x40 bytes):
+  - `+8` DataSetId (must equal the map's, THDB `+0x83d8`, else "invalid DataSetId");
+  - `+0x10` indexed destination type 1–4;
+  - `+0x14`, `+0x24` vectors of `fi_tcl_PositionWGS84`;
+  - `+0x38` nav data type: 1 intersection (`NavIntersectionDestinationZeroCellListSet`), 2 street
+    (`NavStreetDestinationOneCellListSet`), 3 spot (`NavSpotDestinationOneCellListSet`);
+  - `+0x3c` that list set.
+
+  A spot list set holds a vector of `fi_tcl_NavClusterDesc` (16 bytes: level `+4`, u16 `+6`, u32 `+8`, u16 `+0xc`)
+  and a vector of `fi_tcl_NavSpotDestinationOneCellDesc` (100 bytes): one-cell `+4` (link reference
+  `+8 & 0x3ff`), direction `+0xc`, cluster index `+0x18`, side `+0x20`, three EMU offsets `+0x28`/`+0x30`/`+0x38`,
+  WGS84 position `+0x40`. RIF converts them (`0x2912d0` spot, `0x291564` street, `0x2917f8` intersection) into
+  the same cluster + one-cell tables that `rcalc_run.Process.set_locdesc` writes into the job by hand. **The
+  HMI gives destinations as block keys + link references.**
+- **What guidance reads from the map.** The RI worker builds one list set per kind of information
+  (`rc_ri_tcl*ListSetCreator`, strings at `0xbdd3c8`–`0xbdd970`): country, state, county, city, city
+  district and built-up area names; road names and road numbers; lane info; destinations; intersections; data
+  and extra descriptions; POIs; traffic signs; signposts; required permissions; shape points; simple
+  instructions; direction info; entry/exit points; time-dependent closures.
+- **The whole request chain runs** (`radio_route(..., via_rif=True)`; `RouteInfo.announce_dataset`,
+  `create_trip`, `start_route`, `activate`). On the Tortosa test trip it gives the same route as the hand-made job
+  (same links, cost and length). What each step needs:
+  - **DataSetId.** The database announces it with the `RDBAccessibility` status (`rcfi_tclMsgRDBAccessibilityStatus`,
+    ctor `0x191114`, id at `+0xc`). RIF (`0x277d98`) and RI (`0x2317f4`) store it in the THDB (`+0x83d8`). The route
+    process keeps it at `proc+0x624` (`0x314c74`). The value is `DATASET_ID` of `cryptnav/data/dataset.cfg`. The job
+    carries it as the database id (`proc+0x1c78`), and opening a cache handle (`0x17dc8c`) fails with `0x21800c13`
+    when it differs from the database's own id (`+0x598`; `rdb_emu` uses 1 on the hand-made path).
+  - **Object point.** `NavLocationDataDesc +0x14` must hold at least one WGS84 position, else "ObjectPointRef list
+    has no entries".
+  - **Route criteria** (`fi_tcl_RouteSegmentDefinition +0x28`, vector of `fi_tcl_CurrentRouteOption`: type `+8`,
+    weight `+0xc`). Checked by `0x285654`: the weights must add up to 100 (`0x247`); type 1 / 2 / `0x24` set the
+    fast / short / economic flags, and at least one must be set (`0x227`). They become the shares at
+    `proc+0x1f4d..0x1f4f`.
+  - **The job.** `s32StartRCalc` builds RCFI `ActivateRouteCalculation` (function `0x904`, opcode 7) from the
+    stored trip with the generic FI visitor `0x8a4d18` and sends it on RIF channel 1. The route process reads it in
+    `s32OnActivateRouteCalculation` (`0x31c514`): the same visitor walks the message, and the read visitor
+    `rc_rcalc_tclReadVisitorActivateRouteCalculation` (vtable `0xbf33a8`, one slot per FI type) copies it into the
+    process: ids `proc+0x1c70`, locations `0x1d14`/`0x1e04` (`0x32b98c` positions; `0x32bf20` spot, `0x32bd10`,
+    `0x32bb34` street and intersection list sets; FI field `0x247` = start, `0x246` = destination), route options,
+    speed profiles (`0x356a68`).
+  - **Spot one-cells.** One entry per link with a direction `+0x10` (`e8_NavOneCellDirection`, as read in
+    `0x32bf20`: 1 both directions, 2 against the link only, 3 both, 0 none; there is no "with the link only"). The
+    process sets bit 15 itself. RelLength = 100 · offset `+0x2c` / length `+0x34`. The resulting tables are
+    `set_locdesc`'s, except that the first 8 bytes of a one-cell entry hold its WGS84 position (`set_locdesc`: -1,
+    -1).
+  - **Street and intersection destinations** reach the process as references to objects of a block (third table
+    of the location descriptor, `+0xb4`, count `+0xc0`: cluster index, type 1 / 2 / 3). State 1 (`0x210ca0` →
+    `0x214360` → `0x213f4c`) turns them into one-cells by reading the block's objects (`0x181c28`, `0x186cd0`).
+    Address search therefore depends on block contents beyond the road graph.
+  - **Speed profiles.** The job brings one entry per country of the database (`0x1d22`, `0x1670`, `0x05c4`,
+    `0x4254` for IBE), with no speeds. In the car the HMI sends them (CreateTrip `+0x20`, `fi_tcl_SpeedProfiles`).
+    `radio_route` fills each country's default speeds after state 1 on both paths.
+  - **Emulator glue.** The handler asks the state chart (`proc+0x1c0`, absent here) whether it accepts an event
+    (`0x7de394`): `activate` answers no while the job is taken. An empty object at `proc+0x1c0` instead made the
+    route states loop. The handler replies through `proc+0x34`: a fake channel.
+- Not done yet: RouteStatus → RIF (`0x27819c`) → master → THDB route list → RI list sets → guidance.
 
 ## Unicorn pitfall: hooks and delay slots
 

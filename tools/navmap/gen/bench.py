@@ -94,7 +94,8 @@ def trips(bench, path, procs=2):
         if rs is None: print(f'{name:45s} no route   states {r.get("states")}'); continue
         ok += 1
         ratio = f'{rs / card:5.2f}x card ({card:.0f})' if card else ''
-        print(f'{name:45s} {rs:6d} s  {(r["summary"].get("elem_length") or 0) / 1000:6.1f} km  {ratio}')
+        nodp = '' if r.get('guidance_dp', True) else '  NO DECISION POINTS FOR GUIDANCE'
+        print(f'{name:45s} {rs:6d} s  {(r["summary"].get("elem_length") or 0) / 1000:6.1f} km  {ratio}{nodp}')
     print(f'{ok}/{len(res)} trips with a route, {round(time.time() - t0)} s')
 
 

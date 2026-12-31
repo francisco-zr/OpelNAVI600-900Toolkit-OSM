@@ -12,6 +12,9 @@ class Fakes:
     def __init__(s, emu):
         s.emu = emu
         emu.uc.mem_map(FAKE_PAGE, FAKE_SIZE, UC_PROT_ALL)
+        # one code hook for the whole page; each method address is a stub without its own hook
+        from unicorn import UC_HOOK_CODE
+        emu.uc.hook_add(UC_HOOK_CODE, emu._on_stub, begin=FAKE_PAGE, end=FAKE_PAGE + FAKE_SIZE - 1)
         s.next = FAKE_PAGE
         s.calls = []
         s.names = {}
@@ -31,7 +34,7 @@ class Fakes:
             def run(e, i=i, fn=fn):
                 s.calls.append((name, i, hex(e.reg(M.UC_MIPS_REG_RA))))
                 return fn(e) if fn else 0
-            emu.stub(a, run)
+            emu.stub(a, run, hook=False)
         emu.write(o, struct.pack('<I', vt))
         s.names[o] = name
         return o

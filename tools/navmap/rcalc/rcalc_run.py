@@ -96,8 +96,11 @@ class Process:
             return n
         emu.stub(0x7fc250, _open); emu.stub(0x7fb9c0, _write); emu.stub(0x7fc2a0, ret=0)
         emu.stub(0x31d5a0, ret=0)   # 'is a message of this type pending?' (interrupts): no
-        for a in (0x327a70, 0x327158, 0x327528):
-            emu.stub(a, lambda e, a=a: s.msgs.append(hex(a)) or 0)
+        # The thread's status properties are made by its init method (0x218080, below). EMU_PROPS=0 stubs their
+        # senders instead (the emulator before): RouteStatus 0x327a70, ProcessStatus 0x327158 / 0x327528.
+        if os.environ.get('EMU_PROPS') == '0':
+            for a in (0x327a70, 0x327158, 0x327528):
+                emu.stub(a, lambda e, a=a: s.msgs.append(hex(a)) or 0)
         emu.stub(0x29330, s._print_str)
         s.streams = collections.defaultdict(list)
         def _print_int(e):
@@ -122,6 +125,19 @@ class Process:
         # constructors' defaults stay, which differ in about 60 values (U-turn resistance 100/120/90 instead of
         # 180, for one). 0x3e00 is the OS registry read: answered from the radio's registries.uli.
         # EMU_REGISTRY=0 keeps the constructors' defaults (the emulator before this step).
+        # Status properties (0x218080): RouteStatus (FI function 0x903, built by 0x326ec0) at +0x679c and
+        # ProcessStatus (0x902, 0x32702c) at +0x67a0. States 1-11 update them through 0x217190 -> 0x327a70
+        # (RouteStatus: route handle, status code, decision points for guidance, ...) and 0x327158 / 0x327528.
+        # An update copies the new value to property +0x3c and calls 0x7dd020, the framework's notification of
+        # the registered clients (other threads): kept here in s.status (property, value bytes).
+        s.status = []
+        if os.environ.get('EMU_PROPS') != '0':
+            emu.stub(0x7dbe60, ret=0)   # register the property with the framework
+            def _notify(e):
+                p = e.arg(0); kind = 'RouteStatus' if p == emu.u32(s.proc + 0x679c) else 'ProcessStatus'
+                s.status.append((kind, bytes(emu.read(p + 0x3c, 0x90)))); s.msgs.append(kind); return 0
+            emu.stub(0x7dd020, _notify)
+            emu.call(0x218080, s.proc)
         reg = radio_settings.registry()
         if reg is not None:
             s.reg_missing = []
@@ -168,10 +184,11 @@ def endpoint(g, keys, p, lid=None):
     return dict(lid=lid, dist=dd, key=keys.get((f, P)), link=k)
 
 
-def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links=(None, None), log=print, setup=None, stop_after=None, all_copies=True):
+def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links=(None, None), log=print, setup=None, stop_after=None, all_copies=True, via_rif=False):
     """Run states 1 -> 5 -> 8 -> 9 of the radio's route process for A -> B (lon, lat).
     Returns dict(links=[(link index, reverse)], route=elements of the chosen route in order (0x74 bytes each),
-    elems=the whole element list as stored, summary, text, states)."""
+    elems=the whole element list as stored, summary, text, states).
+    via_rif: build the job through the radio's route interface (ri_emu) instead of writing it by hand."""
     ea, eb = endpoint(g, keys, A, links[0]), endpoint(g, keys, B, links[1])
     if not ea['key'] or not eb['key']:
         raise ValueError(f'no block key for {ea["lid"] if not ea["key"] else eb["lid"]}')
@@ -193,14 +210,28 @@ def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links
             en += [(ci, cp[2] | (0x8000 if (d if same else not d) else 0)) for d in dirs]
         return cl, en
     cs, es = copies(ea, [False, True] if start_dir is None else [bool(start_dir)])
-    pr.set_locdesc(0x1d14, cs, es, A)
     cd, ed = copies(eb, [False, True])
-    pr.set_locdesc(0x1e04, cd, ed, B)
-    emu.write(pr.proc + 0x1c70, struct.pack('<HHHHI', 1, 1, 0, 0, 1))   # route, trip, segment, -, database id
-    emu.write(pr.proc + 0x2070, struct.pack('<I', 1))   # database handle (0x17ca34 in the job intake)
-    # database id in the objects that open cache handles (normally copied from the job in state 0)
-    for off in (0x668c + 0x10, 0x4474 + 0x38):
-        emu.write(pr.proc + off, struct.pack('<I', 1))
+    if via_rif:
+        # the radio's own request chain (ri_emu): CreateTrip with spot destinations -> StartRouteCalculation ->
+        # the master's route job -> the route process's ActivateRouteCalculation fills ids, locations, options
+        from ri_emu import RouteInfo, dataset_id
+        ri = RouteInfo(pr); ri.announce_dataset(dataset_id() or 1)
+        def spot(cl, en, where):
+            dirs = {}
+            for ci, l in en: dirs.setdefault((ci, l & 0x7fff), set()).add(bool(l & 0x8000))
+            if any(d == {False} for d in dirs.values()):
+                raise ValueError('a spot destination cannot give only the link direction (start_dir)')
+            return dict(where=where, clusters=[k for k, _ in cl],
+                        cells=[(ci, l, 1 if d == {False, True} else 2) for (ci, l), d in dirs.items()])
+        ri.activate(ri.start_route(ri.create_trip(spot(cs, es, A), spot(cd, ed, B), dict(fast=fast, short=short, green=green))))
+    else:
+        pr.set_locdesc(0x1d14, cs, es, A)
+        pr.set_locdesc(0x1e04, cd, ed, B)
+        emu.write(pr.proc + 0x1c70, struct.pack('<HHHHI', 1, 1, 0, 0, 1))   # route, trip, segment, -, database id
+        emu.write(pr.proc + 0x2070, struct.pack('<I', 1))   # database handle (0x17ca34 in the job intake)
+        # database id in the objects that open cache handles (normally copied from the job in state 0)
+        for off in (0x668c + 0x10, 0x4474 + 0x38):
+            emu.write(pr.proc + off, struct.pack('<I', 1))
     # per-country speed profile of the route options (normally sent by the HMI with the job):
     # entries of u16 country + 8 road classes x 2 speeds (u16); four variants at +0/+4/+8/+0xc,
     # cached index at +0x54, count at +0x56 (lookup 0x20f584). The search looks it up for the country of
@@ -212,10 +243,12 @@ def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links
     cv = pr.r.conv; tb, nc = struct.unpack('<IH', cv.emu.read(cv.ctab, 6))
     cents = [cv.emu.read(tb + 0x84 * q, 0x84) for q in range(nc)]
     cents.sort(key=lambda e: struct.unpack_from('<H', e)[0] != 0x1670)       # Spain first, as before
-    ent = emu.alloc(34 * nc, b''.join(e[:2] + bytes(32) for e in cents))
     cfg = pr.proc + 0x2010
-    emu.write(cfg, struct.pack('<IIII', ent, ent, ent, ent)); emu.write(cfg + 0x54, struct.pack('<HH', 0, nc))
-    emu.write(pr.proc + 0x1f10 + 0x3d, bytes([fast, short, green]))   # route type shares (%)
+    if not via_rif:   # the radio's job brings one entry per country of the database, without speeds
+        ent = emu.alloc(34 * nc, b''.join(e[:2] + bytes(32) for e in cents))
+        emu.write(cfg, struct.pack('<IIII', ent, ent, ent, ent)); emu.write(cfg + 0x54, struct.pack('<HH', 0, nc))
+        emu.write(pr.proc + 0x1f10 + 0x3d, bytes([fast, short, green]))   # route type shares (%)
+    speeds = {struct.unpack_from('<H', e)[0]: struct.pack('<16H', *e[4:0x14]) for e in cents}
     emu.write(emu.u32(pr.proc + 0x1218) + 0x30, b'\x01')   # trace on: state 9 prints the route summary
     from unicorn import UC_HOOK_CODE
     res = dict(summary={}, states=[], ends=(ea, eb))
@@ -229,18 +262,26 @@ def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links
     emu.uc.hook_add(UC_HOOK_CODE, _route, begin=0x325198, end=0x325198)
     if setup: setup(emu, pr, res)   # extra hooks (tracing)
     state = 1
-    for it in range(8):
+    for it in range(int(os.environ.get('EMU_FOLLOW_STEPS', 8)) if os.environ.get('EMU_FOLLOW') else 8):
         emu.write(pr.proc + 0x1ce8, struct.pack('<I', state))
         emu.call(STEPS[state], pr.proc, max_insns=2_000_000_000)
         nxt = emu.u32(pr.proc + 0x1ce8); err = emu.u32(pr.proc + 0x1d8)
         res['states'].append((state, nxt, err))
-        if state == 1:   # the country table at proc+0x6740 is now loaded
-            for q, e in enumerate(cents): emu.write(ent + 34 * q + 2, struct.pack('<16H', *e[4:0x14]))
+        if state == 1:   # the country table at proc+0x6740 is now loaded: default speeds by country code
+            n = struct.unpack('<H', emu.read(cfg + 0x56, 2))[0]
+            for v in range(4):
+                for q in range(n):
+                    a = emu.u32(cfg + 4 * v) + 34 * q; c = struct.unpack('<H', emu.read(a, 2))[0]
+                    if c in speeds: emu.write(a + 2, speeds[c])
         # state 9 ends the run; EMU_FOLLOW=1 (diagnosis) follows the states the radio asks for after it
-        if nxt in (0, 11, 12) or nxt == state or state == 9 and not os.environ.get('EMU_FOLLOW'): break
+        if os.environ.get('EMU_FOLLOW'):
+            print(f'  state {state} -> {nxt} status {err:#x} msgs {pr.msgs[-3:]}', flush=True)
+            if nxt == 0: break
+        elif nxt in (0, 11, 12) or nxt == state or state == 9: break
         if stop_after is not None and state == stop_after: break
         state = nxt
     res['loaded'] = len(pr.r.loaded)
+    res['status'] = pr.status   # status property updates (RouteStatus / ProcessStatus value bytes)
     res['text'] = ''.join(x for x in pr.out if not x.startswith('<'))
     res['route'] = elems = route_chain(res.get('elems', []), res['summary'])   # 'elems' keeps the whole list
     links = [(struct.unpack_from('<H', e)[0] & 0x7fff, bool(struct.unpack_from('<H', e)[0] & 0x8000)) for e in elems]

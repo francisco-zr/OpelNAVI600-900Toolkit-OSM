@@ -69,7 +69,9 @@ def trip(idx, rnw, A, B):
         pickle.dump(dict(route=rr.get('route'), elems=rr.get('elems')), open(os.environ['TRIP_DUMP'], 'wb'))
     return dict(start=ea[1], dest=eb[1], snap_m=(round(ea[0]), round(eb[0])), states=[s[:2] for s in rr['states']],
                 summary=rr.get('summary'), links=len(rr.get('links') or []), secs=round(time.time() - t0),
-                codes=sorted(set(re.findall(r'0x2[0-9a-f]{7}', rr.get('text', '')))))
+                codes=sorted(set(re.findall(r'0x2[0-9a-f]{7}', rr.get('text', '')))),
+                # RouteStatus (0x327a70) checks that the route has decision points for guidance
+                guidance_dp='NO DP for guidance' not in rr.get('text', ''))
 
 
 if __name__ == '__main__':

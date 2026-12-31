@@ -771,7 +771,14 @@ before.
 
 1. Road blocks: node record types `0x01`, `0x21`, `0x31`
    and `0x32`; sections 6, 7 and 9; and how the LID address index refers to
-   links (house numbers).
+   links (house numbers). This matters for generated maps: the HMI hands
+   destinations to the route interface as clusters (block keys) and link
+   references ("one-cells", `procnav_emu_README.md`, "The route interface
+   thread"). If the address index or TMC tables lead to one-cells of the
+   original blocks, address search and traffic messages break when blocks are
+   replaced. Street and intersection destinations are references to objects
+   of a block, turned into links in state 1 (`0x213f4c`, readers `0x181c28` and
+   `0x186cd0`): those objects are not yet identified in the block format.
 2. What `nav_root.dat`, `content.dat` and `CONNECT.dat` record about the
    regional files.
 3. Compare with the user's original 2016 card when its copy is available.

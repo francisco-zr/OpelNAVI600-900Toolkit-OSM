@@ -33,8 +33,10 @@ running the radio's route calculation in an emulator, and generating road data f
   stores in branch-likely delay slots when a memory hook is present, and the results change. Do not put code
   hooks on delay slots. `ProcNav` refuses such code hooks and warns about memory hooks (override:
   `EMU_ALLOW_MEM_HOOKS=1`, for diagnosis only).
-- One full route takes 1–3 minutes and about 1.5 GB of RAM. Run small batches (a handful of trips) and use a
-  process pool sized to the memory.
+- One full route takes 5–20 s and about 1.5 GB of RAM. Use a process pool sized to the memory.
+- Fake C++ objects (`rcalc/fakes.py`) share one code hook for the whole fake page. Do not give each fake method its
+  own hook: Unicorn walks the whole hook list on every hooked instruction, and thousands of one-address hooks made
+  every route about ten times slower.
 - The emulated process loads the radio's route settings from `registries.uli` of the update ISO
   (`route/radio_settings.py`, `navpaths.REGISTRY`): U-turn 180 s, glue-area punishments, resolution per level.
   The PC routers use the same values. `EMU_REGISTRY=0` gives the old constructor defaults (diagnosis only).

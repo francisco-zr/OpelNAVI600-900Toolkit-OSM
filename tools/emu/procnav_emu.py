@@ -232,10 +232,13 @@ class ProcNav:
                         break
         return ' '.join(out)
 
-    def stub(self, addr: int, fn=None, ret: int = 0) -> None:
+    def stub(self, addr: int, fn=None, ret: int = 0, hook: bool = True) -> None:
         """Replace the function at `addr`: call fn(self) and return its value (or `ret`).
 
         fn may also redirect execution itself and return the string 'jumped'.
+        hook=False: the caller has already put one code hook (self._on_stub) over a range that holds addr. Unicorn
+        walks the whole hook list on every hooked instruction, so thousands of one-address hooks (fake vtables)
+        slow down every stubbed call.
         """
         def run() -> None:
             v = fn(self) if fn else ret
@@ -243,7 +246,7 @@ class ProcNav:
                 self._return(_sx32(v or 0) & 0xffffffffffffffff)
         new = addr not in self._stubs
         self._stubs[addr] = run
-        if new:
+        if new and hook:
             self.uc.hook_add(UC_HOOK_CODE, self._on_stub, begin=addr, end=addr)
 
     def arg(self, i: int) -> int:
