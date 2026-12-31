@@ -113,7 +113,7 @@ class Process:
             def _w(uc, acc, addr, size, value, user):
                 print(f'  write {addr - s.proc:#x} = {value & 0xffffffff:#x} at pc {emu.reg(M.UC_MIPS_REG_PC):#x} bt {emu.backtrace(4)}')
             emu.uc.hook_add(UC_HOOK_MEM_WRITE, _w, begin=lo, end=lo + 7)
-        emu.call(0x217ae8, s.proc, s.fk.obj('app'), 0x1e, s.fk.obj('arg3'), RDB_OBJ)
+        emu.call(0x217ae8, s.proc, s.fk.component('app'), 0x1e, s.fk.obj('arg3'), RDB_OBJ)
         # the member allocations of the thread's init method 0x2193e4 (without its OS parts)
         st = s.proc + 0x1d8
         for fn, off in ((0x20dd14, 0x6794), (0x31d874, 0x1c70), (0x30a9b8, 0x4474), (0x2edb68, 0x668c), (0x2a0588, 0x6728)):
@@ -129,13 +129,20 @@ class Process:
         # ProcessStatus (0x902, 0x32702c) at +0x67a0. States 1-11 update them through 0x217190 -> 0x327a70
         # (RouteStatus: route handle, status code, decision points for guidance, ...) and 0x327158 / 0x327528.
         # An update copies the new value to property +0x3c and calls 0x7dd020, the framework's notification of
-        # the registered clients (other threads): kept here in s.status (property, value bytes).
+        # the registered clients (other threads): kept here in s.status (property, value bytes). Other properties
+        # (RI's RouteInfoStatus, ...) go through the framework's code.
         s.status = []
         if os.environ.get('EMU_PROPS') != '0':
             emu.stub(0x7dbe60, ret=0)   # register the property with the framework
-            def _notify(e):
-                p = e.arg(0); kind = 'RouteStatus' if p == emu.u32(s.proc + 0x679c) else 'ProcessStatus'
-                s.status.append((kind, bytes(emu.read(p + 0x3c, 0x90)))); s.msgs.append(kind); return 0
+            def _notify(e):   # (kind, value bytes, data of the RouteStatus vector at value +0x54)
+                p = e.arg(0)
+                kind = {emu.u32(s.proc + 0x679c): 'RouteStatus', emu.u32(s.proc + 0x67a0): 'ProcessStatus'}.get(p)
+                if kind is None: return 'jumped'   # other threads' properties (RouteInfo): the framework's own code
+                vec = b''
+                if kind == 'RouteStatus':
+                    b, n = emu.u32(p + 0x3c + 0x54), emu.u32(p + 0x3c + 0x58) - emu.u32(p + 0x3c + 0x54)
+                    if b and 0 < n < 0x10000: vec = bytes(emu.read(b, n))
+                s.status.append((kind, bytes(emu.read(p + 0x3c, 0x90)), vec)); s.msgs.append(kind); return 0
             emu.stub(0x7dd020, _notify)
             emu.call(0x218080, s.proc)
         reg = radio_settings.registry()
@@ -215,7 +222,7 @@ def radio_route(g, keys, A, B, fast=100, short=0, green=0, start_dir=None, links
         # the radio's own request chain (ri_emu): CreateTrip with spot destinations -> StartRouteCalculation ->
         # the master's route job -> the route process's ActivateRouteCalculation fills ids, locations, options
         from ri_emu import RouteInfo, dataset_id
-        ri = RouteInfo(pr); ri.announce_dataset(dataset_id() or 1)
+        ri = pr.ri = RouteInfo(pr); ri.announce_dataset(dataset_id() or 1)   # pr.ri: for setup / later steps
         def spot(cl, en, where):
             dirs = {}
             for ci, l in en: dirs.setdefault((ci, l & 0x7fff), set()).add(bool(l & 0x8000))

@@ -428,7 +428,118 @@ round the same city block, with the same link lengths and turn costs in a differ
   - **Emulator glue.** The handler asks the state chart (`proc+0x1c0`, absent here) whether it accepts an event
     (`0x7de394`): `activate` answers no while the job is taken. An empty object at `proc+0x1c0` instead made the
     route states loop. The handler replies through `proc+0x34`: a fake channel.
-- Not done yet: RouteStatus → RIF (`0x27819c`) → master → THDB route list → RI list sets → guidance.
+- **After the route** (`RouteInfo.deliver_status`, works):
+  - Message opcodes, from the thread message maps (entries of 16 bytes: service | 0x45, opcode << 16 | function,
+    handler): 2 MethodStart, 5 abort, 6 error, 7 MethodResult, 8 status, 0xa/0xb/0xc result first/middle/last.
+    The RIF map is filled by `0x1a125c` (table `0xfc0190`), the RI map by `0x193994` (`0xfc0020`).
+  - The route process's property updates go to RIF as status messages: ProcessStatus (`0x902`) → `0x278694`,
+    RouteStatus (`0x903`) → `0x27819c`. RIF takes them only for properties it is registered to: table at
+    `rif+0x958`, one word per property (`+0x3c` / `+0x40` for these two; 1 registering, 2 unregistering,
+    3 registered, 4 not registered). They are marked registering (1) at start-up by RIF's state-chart transition
+    `rc_rif_tclTransitionToNormalPause` (`RouteInfo.rif_start`, see below); without it `deliver_status` marks the two
+    itself. The first status moves them to 3.
+  - The master (`s32ReceiveRouteStatusSt` `0x33afb0`) then moves trip 10 through TripStatus 1 → 2 → 3, stores the
+    route in the THDB (`0x22c41c`) and sends RCFI function `0xd01` (trip, route, 5) on RIF channel 17.
+  - `0xd01` is served by RI (`0x2353d8`, `s32UpdateRouteInfoList`): "Attach RL 1 TH:10 RH:1", RouteInfoStatus
+    PARTIAL, and two requests to service `0x16` (IntNaviFI): **GetRoadPathInfo** (`0x602`) to thread `0x19`
+    and function `0x142` to thread `0x14`.
+  - GetRoadPathInfo is served by the map database thread (`mdb_tclMapDataBase`; map initialiser `0x165b70`,
+    handler `0x16bbe0`). It answers in parts (first/middle/last) with the **clusters of the route's path**
+    (`bSendReqCluster`, `bPackPathReadyClusters`); it gets them through service `0x56`. RI reads the clusters
+    (`0x234328` → parser `0x234164`, generic read visitor `0x858a2c`, "Clustercount RoadPathInfoMsg") and then
+    builds the route-info list sets (`0x1a04f0`). So names, manoeuvres and signposts for guidance come from blocks
+    that MDB reads again, not from the route process.
+- **The map database thread (MDB) in the emulator** (`rcalc/mdb_emu.py`, works; whole chain in
+  `rcalc/guide_chain.py`, about 8 s and 250 MB for a short trip):
+  - Thread id `0x19`; built by `mdb_tclComponent` (`0x1651c4`): constructor `0x166b2c(mdb, app, component,
+    0x172a8c())`, size `0x4f4`, init = vtable slot 13 (`0x16867c`). The component's slot 6 opens its client
+    channels (DAPI_INTNAVIFI, DAPI_TMCFI, DATASERVER_LI).
+  - GetRoadPathInfo needs the internal state chart (`mdb+0x200`) out of NO_DATA_AVAILABLE
+    (`s32CheckNLoadAllDataTable` `0x16b908`). `s32OnCheckAllDataSetStatus` (`0x16a9f0`) wants four flags:
+    `+0x4b0` service 6 (ResInf) available, `+0x4b3` service 7 (RawData) available, `+0x4b4` service `0x12`
+    available (service-state messages: header byte `0x18` = 0, handlers `0x16ae40`, `0x16b348`, `0x16b20c`), and
+    `+0x4b5` DAPI data available from `dap_resinffi DefaultDatasetStatus` (service 6, property 7, handler
+    `0x16ab7c`; FI constructor `0x6e610`, `fi_tcl_DapDataSetInfo` at FI `+0x18`: MediumID `+4`, DatasetID `+8`,
+    `fi_tcl_e8_DapDataAvailable` value `+0x10`). The state chart also wants the system state Normal
+    (`Normal::vOnEnter` only calls `0x1714b0` on the internal chart).
+  - With those, MDB loads its tables (area header, prefix, language, traffic sense, speed limit, speed factors,
+    ReqPerm) through the DAPI RNW loader (`dap_rnw_if_tclloader`, objects at `mdb+0x210` / `mdb+0x2c0`) and the
+    internal chart goes to state 2 (data access). The loader creates a shared memory (`0x7fb730` / `0x7fbbc0`, name
+    from `0x9fd624` at loader `+0x20`) and sends `dap_rnwfi` requests (service `0x12`, MethodStart) synchronously
+    through the app object's slot 16. **No thread in ProcNav serves service `0x12`**: the RNW data server is
+    another process on the radio, so `mdb_emu` serves it from the card files:
+    - `0x100` GetRootFileHeader: the first `u32(root, 0)` bytes of `nav_root.dat`;
+    - `0x102` GetGlobalInstructionRecord / `0x103` GetGlobalAreaRecord: the `nav_root.dat` ranges of root records
+      `0x2c` / `0x2b` (`0x102` not asked yet);
+    - `0x101` `dap_rnw_readcluster`: request `u8 order type, u32 DataSetId, u32, u32, shared memory name, string`,
+      then a list of `(block key: u32 flags, u16 used size, u16 tile id >> 16; u8 parts)`. Result: the same list of
+      `fi_tcl_ClusterResultInfo` = the key, `fi_tcl_StructureReference` (four `fi_tcl_MemPos` = offset, size in
+      the shared memory), `u16` error. Parts (the loader's copy `0xb683ac`): bit 0 the block itself (its first
+      `u16`, the used size, is checked against the key), bit 1 the block's **annex** in `aex/aexNNNNN.dat`
+      (section 0 record `0x45` = `u32 offset, u16 size`), bit 3 a fourth position (not asked yet);
+    - every answer is a MethodResult whose header has the client's application id at `+0xe` (the sync receiver
+      checks it at `0xb679f4`).
+  - Record `0x53` (ReqPerm table) is not in this card's root header: MDB reports it and goes on.
+  - Emulator glue: the persistent cache file `/dev/ffs/cfg/navi/mdbcomp.ini` does not exist (`0x7d50dc` fails),
+    MDB's error report `0x165088` is logged, and the static initialiser `0x523c(1, 0xffff)` builds the empty
+    message part `0xfb3190` that every new AMT message starts with (without it the first answer crashes).
+  - GetRoadPathInfo (`0x16bbe0`; request `intnavifi GetRoadPathInfo MethodStart` = priority, DataSetId,
+    `fi_tcl_NavPlainPathListSet`: the route's clusters and its path elements, plus the wanted categories): the
+    road data server (`mdb+0x204`) loads the clusters with readcluster (59 for an 8 km trip). The thread loop
+    (`0x16cdfc`) calls `bProcessRoadDataRequests` (`0x206950`) while its request pool is not empty
+    (`rds+0xcc`); each call sends one part with `bSendResultStream` (`0x1f9088`: one MethodResult, opcode 7, or
+    First `0xa` / Middle `0xb` / Last `0xc`) through the thread's `+0x34` channel.
+  - RI takes the parts with handlers `0x234694` (opcode 7), `0x234604` (First), `0x234574` (Middle) and
+    `0x2344e4` (Last), all through `0x234328` with the part as `0x602 << 16 | opcode << 8`. RI's `0x194660`
+    polls its message queue (thread `+0x40`, `0x7db9c4` = receive with timeout) for more parts of the same answer;
+    when none is left, `0x240288` handles each changed route-info list (`0x23fa1c`). With the parts delivered in
+    order, `vCreateRouteInfoListSets` reaches the route's last element (LastCompl = number of links) and RI sets
+    RouteInfoStatus PARTIAL.
+  - RI asks for categories 0 three times (its configured list); its own reader reports them as invalid.
+- **RIF's channels** (`0x26df84`: open(thread id, service), slot k at `rif + 4k`): 1-10 the route processes
+  (threads `0x1e`, `0x2a`-`0x32`, RCFI `0x2c`), 11 thread `0x26`, 12 thread `0x14` IntNaviFI (`0x16`), 13 thread
+  `0x14` service `0xa`, 14 thread `0x27` **posfi** (`0x1e`, positioning), 15 thread `0x1f` **rgfi** (`0x1f`,
+  guidance interface RGIF), 16 thread `0x33`, 17 thread `0x34` = RI, 18 thread `0x36` service `0x50`.
+- **RIF's start-up registrations** (`RouteInfo.rif_start`, works): the transition
+  `rc_rif_tclTransitionToNormalPause` (vtable `0xbe19d0`, execute `0x289638(transition, event, chart)`, RIF at
+  `chart+0xa0`) raises the command counter and marks 'registering' in `rif+0x958` for each property and sends the
+  UpRegs (send opcode 3): posfi `0x10` and `0x23`, GuidanceStatus `0x105` (RGIF), **RouteInfoStatus `0xe` for trips
+  1-10** (to RI), `0xb01`, RouteStatus / ProcessStatus to the route processes, `0xc04`.
+- **Traffic messages for the route** (`RouteInfo.deliver_no_traffic`, works): RI's `0x142` is IntNaviFI
+  GetSpecificTrafficMessages to the traffic event manager (`edmcomp`, thread `0x14`; server handler `0x131918`).
+  The emulator answers as that thread does with no traffic message: MethodResult (RI handler `0x233b40`) =
+  `u32`, DataSetId, the request's path (`fi_tcl_NavPlainPathListSet`), an empty `fi_tcl_TMInfoListSet` (five empty
+  lists), the request's route and trip handle bytes. The header's command counter (`+0x1c`) must be the one RI sent
+  with (send argument 5, kept from `ri+0x724` in the route-info list `+0x1e`). Then RouteInfoStatus becomes
+  **COMPLETE**.
+- **RouteInfoStatus** (RCFI `0xe`, works): RI keeps one property per trip, `rc_rif_tclPropRouteInfoStatus`
+  (`ri+0x654 + 4*trip`; index 0 is the dispatcher `rc_tclRHDispProperty`, handler `0x219660`, which picks the
+  trip's property by the trip handle). The framework property (`rtf_tclProperty`, handler `0x7ddd38`: opcode 3
+  UpReg → `0x7ddacc`) stores the sender's message context as a client (list `+0x28`, 0x1c bytes each, count
+  `+0x2c`, room for 32) and sends it the current status at once. On every change RI marks the clients
+  (`0x7dce74`) and sends to each (`0x7dd020` → slot 8 `0x1a5f88`, send opcode 6, addressed by the stored context).
+  `RouteInfo.deliver_upreg` delivers RIF's UpRegs; `deliver_route_info_status` gives the statuses to RIF
+  (map opcode 8 → `0x278c90`), which checks the trip's counter and state in `rif+0x958` (counters `+0x4c`,
+  states `+0x60`), updates TripStatus (8) and "Update RouteInfoStatus".
+- **GetRouteInfo** (RCFI `0x10`, `RouteInfo.get_route_info`, works): the guidance interface asks RIF
+  (`s32OnGetRouteInfo_Start`, `0x27dbcc` → `0x27d3dc`, request `rcfi_tclMsgGetRouteInfoMethodStart` = trip,
+  route, segment). While the THDB route (`0x274d44`) has `+0x1c` set, RIF parks the request as a
+  `rc_rif_tclContextGetRouteInfo` (context manager, type 7) and answers it from the RouteInfoStatus handler
+  (`0x27890c` → `0x2760f0`). With the statuses delivered, RIF answers with `rcfi_tclMsgGetRouteInfoMethodResult`
+  (about 460 bytes for a 20-link trip) on its own channel, addressed to the asker.
+- RIF also wants the **vehicle's position**: posfi property `0x10` from thread `0x27` (RIF handler `0x279028` →
+  `0x277b1c`, stored at THDB `+0x834c`: link, direction, tile). Without it RIF reports "current pos not in
+  routelist -> driver disregards route" and "OneCellLength is 0".
+- Emulator glue found on the way:
+  - A message object holds its data pointer twice (`+4` and the kind-1 handle at `+0x10`); receivers read the
+    header through the handle, so a copied message must update both.
+  - Properties keep their component through a second base at `+0x28` (`rtf_tclProperty +0x10`): its slot 10 is
+    asked before notifying clients and slot 14 for a client's interface version. `Fakes.component` gives fake
+    components that base.
+  - `rcalc_run` catches the route process's RouteStatus / ProcessStatus notifications at `0x7dd020`; every other
+    property goes through the framework's code.
+- Not done yet: the positioning thread (posfi, thread `0x27`) or a faithful position for RIF, and the guidance
+  threads (RGIF thread `0x1f`, the worker and SPEECH, built by `0x357674`) that take the GetRouteInfo result.
 
 ## Unicorn pitfall: hooks and delay slots
 

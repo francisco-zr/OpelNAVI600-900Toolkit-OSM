@@ -38,3 +38,11 @@ class Fakes:
         emu.write(o, struct.pack('<I', vt))
         s.names[o] = name
         return o
+
+    def component(s, name, impl=None):
+        """A fake component object (the CCA application a thread belongs to). Properties keep it through a second
+        base at +0x28 (rtf_tclProperty +0x10): that base gets its own fake vtable, '<name>_svc' (slot 10 is asked
+        before notifying the clients, slot 14 for a client's interface version; 0 = no objection / any)."""
+        o = s.obj(name, impl=impl)
+        s.emu.write(o + 0x28, struct.pack('<I', s.emu.u32(s.obj(name + '_svc'))))
+        return o
