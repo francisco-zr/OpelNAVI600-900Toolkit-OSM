@@ -15,13 +15,13 @@ import level2  # noqa: E402
 POS = {'A': (0.0, 40.0), 'B': (0.0013, 40.0), 'C': (0.0013, 40.001), 'D': (0.0, 40.001)}
 
 
-def net(diag_f1=0, ab_f1=0):
+def net(diag_f1=0, ab_f1=0, diag_f0=0):
     """links 0: A-B, 1: B-C, 2: A-D, 3: D-C, 4: A-C (the diagonal, shortest)"""
-    ends = [('A', 'B', ab_f1), ('B', 'C', 0), ('A', 'D', 0), ('D', 'C', 0), ('A', 'C', diag_f1)]
+    ends = [('A', 'B', ab_f1, 0), ('B', 'C', 0, 0), ('A', 'D', 0, 0), ('D', 'C', 0, 0), ('A', 'C', diag_f1, diag_f0)]
     links = []
-    for i, (a, b, f1) in enumerate(ends):
+    for i, (a, b, f1, f0) in enumerate(ends):
         pa, pb = POS[a], POS[b]
-        links.append(dict(id=i, a=a, b=b, f1=f1, pts=[pa, pb], len=level2.metres(pa, pb)))
+        links.append(dict(id=i, a=a, b=b, f0=f0, f1=f1, pts=[pa, pb], len=level2.metres(pa, pb)))
     by_node = collections.defaultdict(list)
     for l in links:
         by_node[l['a']].append((l['id'], 0)); by_node[l['b']].append((l['id'], 1))
@@ -54,6 +54,10 @@ class DetailPath(unittest.TestCase):
         self.assertIn(self.path(net(diag_f1=0x20)), ([0, 1], [2, 3]))
         # and A-B one-way backward too: only A-D-C is left
         self.assertEqual(self.path(net(diag_f1=0x20, ab_f1=0x20)), [2, 3])
+
+    def test_no_tracks(self):
+        # a track (class 6/7, f0 & 7 >= 6) is never part of a level-2 course, however short
+        self.assertIn(self.path(net(diag_f0=0x76)), ([0, 1], [2, 3]))
 
     def test_no_way(self):
         d = net(diag_f1=0x400)

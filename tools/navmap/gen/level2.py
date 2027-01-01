@@ -87,6 +87,7 @@ class Detail:
                 # course left it over a 432 m service road to the other carriageway, which went onto level 1 and made
                 # the A-23 northbound cost 35 times the card's (the wider ends reach the other carriageway instead)
                 if L[i]['f1'] & 0x400: continue
+                if L[i]['f0'] & 7 >= 6: continue            # tracks (class 6/7) are never level-2 courses
                 w = cost(i)
                 if w is None: continue
                 m = L[i]['a'] if e else L[i]['b']
@@ -352,10 +353,13 @@ def plan(P2, targets, links, by_node, pos, log=print, kept_groups=None):
         # Donostia went round by Zarautz).
         tries = ([('hub', 600.0)] if hs or he else []) + [(40, 600.0), (150, 600.0), (150, 2000.0), (400, 2000.0)]
         for r, dev in tries:
-            if r == 'hub':        # only the nodes the earlier courses used there (at an end that has some)
-                # distinct costs: the heap compares nodes (ints and tuples) on equal costs
-                st = {n: 1e-3 * q for q, n in enumerate(sorted((n for n in hs if n in s_pos), key=str))} if hs else ends_at(sp or g[0], 40, None)
-                en = {n: 1e-3 * q for q, n in enumerate(sorted((n for n in he if n in s_pos), key=str))} if he else ends_at(ep or g[-1], 40, None)
+            if r == 'hub':        # prefer the nodes earlier courses used there, without excluding nodes near the end
+                # (hard restriction to hubs forced courses onto fringe nodes 350 m away off the motorway: Sant Cugat 125).
+                # Hubs only within 250 m count; among them and nearby nodes the walk chooses by distance + PEN.
+                pa0, pb0 = sp or g[0], ep or g[-1]
+                hsn = {n for n in (hs or ()) if n in s_pos and metres(s_pos[n], pa0) <= 250.0}
+                hen = {n for n in (he or ()) if n in s_pos and metres(s_pos[n], pb0) <= 250.0}
+                st = ends_at(pa0, 150, hsn or None); en = ends_at(pb0, 150, hen or None)
             else: st = ends_at(sp or g[0], r, hs); en = ends_at(ep or g[-1], r, he)
             # a short level-2 link (56 m west of Zarautz): the nodes around its two ends are the same ones, the walk
             # from them is empty and the retry without them had no end left. Each node belongs to the end it is nearer.
@@ -371,7 +375,7 @@ def plan(P2, targets, links, by_node, pos, log=print, kept_groups=None):
                 if p == []: p = net.path(s0, {n: c for n, c in e0.items() if n not in s0}, gg, maxdev=dev, banned=banned)
                 res[dr] = p
             if all(res.get(dr) is not None for dr in dirs):
-                if r == 'hub': stats['level-2 course at the nodes of the other courses there'] += 1
+                if r == 'hub' and (hsn or hen): stats['level-2 course at the nodes of the other courses there'] += 1
                 break
             if r != 'hub': stats['level-2 course retried (wider ends or guide)'] += 1
         return res
@@ -383,8 +387,36 @@ def plan(P2, targets, links, by_node, pos, log=print, kept_groups=None):
     def show(c):
         return [(i, links[i]['tags'].get('highway'), links[i]['tags'].get('ref'), round(links[i]['len']), kept_groups.get(i),
                  tuple(round(v, 4) for v in links[i]['pts'][0]), tuple(round(v, 4) for v in links[i]['pts'][-1])) if i is not None else 'jump' for i, r in (c or [])]
+    def split_guide_gaps(g, gap_m=100.0):
+        """split a guide polyline where consecutive points jump by more than gap_m"""
+        if not g or len(g) < 2: return [g] if g else []
+        cuts = [q for q in range(1, len(g)) if metres(g[q - 1], g[q]) > gap_m]
+        if not cuts: return [g]
+        out = []; a = 0
+        for b in cuts + [len(g)]:
+            seg = g[a:b]
+            if len(seg) >= 2: out.append(seg)
+            a = b
+        return out
+
     def course_whole(g, sp, ep, dirs, hs=None, he=None):
-        res = course(g, sp, ep, dirs, hs, he)
+        gs = split_guide_gaps(g)
+        if len(gs) > 1:
+            sub = []
+            ok = True
+            for q, gr in enumerate(gs):
+                r = course(gr, sp if q == 0 else None, ep if q == len(gs) - 1 else None, dirs,
+                           hs if q == 0 else None, he if q == len(gs) - 1 else None)
+                if any(r.get(dr) is None for dr in dirs): ok = False; break
+                sub.append(r)
+            if ok:
+                cat = lambda x: [y for q, r in enumerate(sub) for y in ([(None, False)] if q and r[x] and sub[q - 1][x] else []) + (r[x] or [])]
+                res = {dr: cat(dr) for dr in dirs}
+                stats['level-2 courses split at member-chain gaps'] += 1
+            else:
+                res = course(g, sp, ep, dirs, hs, he)
+        else:
+            res = course(g, sp, ep, dirs, hs, he)
         if DBG[0]:
             for dr in dirs: log('L2_DEBUG course', dr, 'ends', sp, ep, 'hubs', hs, he, show(res.get(dr)))
             log('L2_DEBUG partial kept', partial_kept(res) if all(res.get(dr) is not None for dr in dirs) else None)

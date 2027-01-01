@@ -1668,6 +1668,15 @@ def main():
                 if alt: L['main'] = alt[0]; keep_l1.append(L); stats['level-1 links given to another main block (end out of range)'] += 1
                 else: stats['level-1 links left out (end out of every main block range)'] += 1
             l1links = keep_l1
+            # List-3 members (s3mem) exclude junction-area links (f1 bit 13, 0x2000) on chains that have other members;
+            # topology and pocket checks keep the full unchanged l1links. f2 is the sum of the listed members' f2.
+            for L in l1links:
+                fls = L.get('flags')
+                sq = [q for q, (i, rev) in enumerate(L['members'])
+                      if L.get('kept') or links[i].get('raw') or not links[i]['f1'] & 0x2000]
+                if not sq: sq = list(range(len(L['members'])))
+                L['s3mem'] = [L['members'][q] for q in sq]
+                L['s3flags'] = [fls[q] if fls else None for q in sq]
             # The radio searches level 1 from both ends and does not drop back to detail: a level-1 node that cannot
             # be reached from the rest of level 1, or cannot reach it (a one-way street whose way back is not level 1,
             # a seam with kept card links), ends the search with no route (Valencia: Requena -> Valencia-Nord climbed
@@ -1726,7 +1735,7 @@ def main():
                 for k, j in enumerate(js, 1): l1num[j] = (m, k)
             l1of = {}
             for j, L in enumerate(l1links):
-                for i, rev in L['members']: l1of[i] = (j, rev)
+                for i, rev in L['s3mem']: l1of[i] = (j, rev)
             log('level-1 links', len(l1links))
             # ---------------- main blocks
             fails = {}; l1f1 = {}
@@ -1812,25 +1821,19 @@ def main():
                         ext.append((j, ni)); extidx[j] = len(js) + len(ext); inst1[j].append((m, extidx[j])); ext1_node[(m, j)] = n
                 plan1[m] = (ext, extidx)
             def mem_f2(i):
-                """what a detail member adds to its level-1 link's length: nothing inside a junction area (f1 bit 13). On the
-                card such links are in no member list and a level-1 link's f2 is the sum of its members: the level-1 link over
-                the A-397 → A-7 connector at San Pedro de Alcántara (nav24532 16384:0x20) has one 53 m member while its nodes lie
-                550 m apart, in the interchange on either side. The radio's search costs level-1 and level-2 links by their f2
-                (it reads +0x24 of the converted record on every level), so counting the ramps made every change of road at
-                level 1 and 2 too dear: level-2 links 1081344:275/276 came out 1.5 km and 1 km long (card 53 m and 45 m), and
-                Ronda → Algeciras left the A-7 at San Pedro for a detour."""
-                return 0 if links[i]['f1'] & 0x2000 else links[i]['f2']
+                """f2 of a listed level-1 member (junction-area links are not in s3mem, as on the card)."""
+                return links[i]['f2']
             def l1rec(j):
                 """f0..f3 of level-1 link j's owner record"""
                 L1 = l1links[j]
                 if L1.get('kept'): return tuple(FR1['keep'][L1['kept'][0]][L1['kept'][1]]['f'])
-                l0 = links[L1['members'][0][0]]
+                l0 = links[L1['s3mem'][0][0]]
                 return (l0['f0'] & 0x3ff, l1f1[j], l1f2(j), 0x100)
             def l1f2(j):
                 L1 = l1links[j]
                 if L1.get('kept'): return FR1['keep'][L1['kept'][0]][L1['kept'][1]]['f'][2]
-                fl = L1.get('flags') or [0] * len(L1['members'])
-                return max(1, min(0xffff, sum(mem_f2(i) for (i, rev), f in zip(L1['members'], fl) if f & 0x6000 != 0x4000)))
+                return max(1, min(0xffff, sum(mem_f2(i) for qi, (i, rev) in enumerate(L1['s3mem'])
+                                              if not (L1.get('flags') and L1['s3flags'][qi] & 0x6000 == 0x4000))))
             l2stats = collections.Counter()
             inst1_ext = {j: [(m, k) for m, k in v if j not in copy1[m]] for j, v in inst1.items()}   # level 2 lists externals
             # Level-2 courses over kept level-1 instances (copies/externals of outer level-1 links, ki_mem): the
@@ -1839,7 +1842,8 @@ def main():
             # level-1 link there: the owner was left without members and with length 0, and the radio, coming down
             # to Requena from level 2, got onto level 1 only at Utiel (Requena -> Valencia-Nord 2.7 times the card).
             # The instances get the numbers the main blocks give them below (after own links and externals).
-            l1links_x = list(l1links); l1of_x = dict(l1of); l1num_x = dict(l1num); kif2 = {}
+            l1links_x = [dict(L, members=L['s3mem'], flags=L['s3flags'] if L.get('flags') else None) for L in l1links]
+            l1of_x = dict(l1of); l1num_x = dict(l1num); kif2 = {}
             for m in mains:
                 nono = [(k, inf) for k, inf in sorted(FR1['keep'].get(m, {}).items()) if inf and inf['kind'] not in (0, 'broken')]
                 for q, (k, inf) in enumerate(nono, 1):
@@ -1929,22 +1933,22 @@ def main():
                 s5 = []
                 for j in js:
                     L1 = l1links[j]; mem = b''; f2 = 0; poly = []
-                    for q, (i, rev) in enumerate(L1['members']):
+                    for qi, (i, rev) in enumerate(L1['s3mem']):
                         l = links[i]; k = num[i][1]; ci = kids.index(l['blk']) + 1
                         ow = l['f1'] & 0x30; fl = 0
                         if ow: fl = 0x2000 if (ow == 0x10) != rev else 0x4000
-                        if L1.get('flags'): fl = L1['flags'][q]                       # both carriageways in one link
+                        if L1.get('flags'): fl = L1['s3flags'][qi]                    # both carriageways in one link
                         if (l.get('raw') or {}).get('kind') in (4, 6): fl |= 0x400     # member flags follow the target, as in list 4
                         mem += struct.pack('<HH', k | (0x8000 if rev else 0) | fl, ci); memfl[i] = fl & 0x6000
                         if L1.get('flags') and fl & 0x6000 == 0x4000: continue           # f2 and shape: the forward carriageway
                         f2 += mem_f2(i)
                         pts = l['pts'][::-1] if rev else l['pts']
                         poly += pts if not poly else pts[1:]
-                    l0 = links[L1['members'][0][0]]
+                    l0 = links[L1['s3mem'][0][0]]
                     sel = simplify(poly, 60.0)[1:-1]
                     pl = b''.join(struct.pack('<hh', *node_xy(M, p)) for p in sel)
                     L = {3: mem, 5: pl}
-                    rec = (l0['f0'] & 0xff | (l0['f0'] & 0x300), l1f1[j], max(1, min(0xffff, f2)), 0x100)
+                    rec = (l0['f0'] & 0xff | (l0['f0'] & 0x300), l1f1[j], l1f2(j), 0x100)
                     if L1.get('kept'):                       # the card's record: its copies outside hold the same values
                         inf = FR1['keep'][m][L1['kept'][1]]; rec = inf['f']; L = kept_lists(inf['L']); L[3] = mem
                         if j not in l1par and inf.get('l2'): L[2] = inf['l2']
@@ -1962,7 +1966,7 @@ def main():
                     if j in copy1[m]:                                      # copy: the owner's record, kind 4 (list 3 below)
                         r0 = l1rec(j); s5.append((0x8000 | (r0[0] & 0x1fff), r0[1], r0[2], 0x100, sum(1 << x for x in L), L))
                     else:                                                  # external: kind 5 (the card has no kind 7 at level 1)
-                        s5.append((0xa000 | (links[l1links[j]['members'][0][0]]['f0'] & 0x1fff), l1f1[j], 0, 0, sum(1 << x for x in L), L))
+                        s5.append((0xa000 | (links[l1links[j]['s3mem'][0][0]]['f0'] & 0x1fff), l1f1[j], 0, 0, sum(1 << x for x in L), L))
                 for k, inf in fr1:
                     L = kept_lists(inf['L'])
                     if inf.get('l2'): L[2] = inf['l2']
@@ -2279,7 +2283,7 @@ def main():
             ext1, extidx1 = plan1[m]; first = len(l1per.get(m, []))
             for q, (j, ni) in enumerate(ext1, 1):
                 L1 = l1links[j]; mem = b''; want = (4, 6) if j in copy1[m] else (5, 7)   # copies list copies, externals externals
-                for r, (i, rev) in enumerate(L1['members']):
+                for qi, (i, rev) in enumerate(L1['s3mem']):
                     here = [(b, k) for b, k in inst.get(i, []) if b in kidset and inst_kind[(b, i)] in want]
                     if links[i]['blk'] in kidset: here = [(links[i]['blk'], num[i][1])] if j in copy1[m] else []
                     if not here: continue
@@ -2287,7 +2291,7 @@ def main():
                     kind = 0 if b == links[i]['blk'] else inst_kind[(b, i)]
                     ow = links[i]['f1'] & 0x30; fl = 0
                     if ow: fl = 0x2000 if (ow == 0x10) != rev else 0x4000
-                    if L1.get('flags'): fl = L1['flags'][r]
+                    if L1.get('flags'): fl = L1['s3flags'][qi]
                     fl |= 0 if kind == 0 else 0x400 if kind in (4, 6) else 0xc00
                     mem += struct.pack('<HH', k | (0x8000 if rev else 0) | fl, kids.index(b) + 1)
                 if not mem: continue

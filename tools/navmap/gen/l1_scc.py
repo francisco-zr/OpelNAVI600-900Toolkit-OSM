@@ -57,7 +57,7 @@ def block_data(name):
         if 4 in L:
             for j in range(0, len(L[4]), 4):
                 e, n = struct.unpack_from('<HH', L[4], j)
-                if not e & 0x1c00 and n < len(nb) and nb[n]: own = (nb[n], e & 0x3ff); break
+                if not e & 0x1c00 and 1 <= n <= len(nb) and nb[n-1]: own = (nb[n-1], e & 0x3ff); break
         if own: gid[k] = own
         else: stats['instance without owner'] += 1
     nodes = []

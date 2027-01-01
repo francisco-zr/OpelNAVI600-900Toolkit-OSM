@@ -224,15 +224,16 @@ s and about 1.5 GB of memory; `gen_route_test.py` runs as many processes as free
 - The radio's route list is a linked list (`rcalc/route_list.py`); with both start directions it holds one
   route per direction.
 - Iberia (2027-01-01): the generator runs chunk by chunk over the whole peninsula (`gen/bench.py`,
-  `gen/gen_iberia.py`). On the 18-chunk bench built from the card, all 56 trips finish, most within 0.8–1.2×
-  the card's time. The full map is not built yet. Open, in order (details and how to resume in `PLAN.md`):
-  - some level-2 links come out far longer than the card's (68 links of 1 km or more are over 1.25×; one
-    near Sant Cugat is 8.2 km against 1.4 km): the level-2 course leaves the motorway for local roads when its
-    ends are held to the nodes that earlier courses used;
-  - Buñol → Valencia 1.39×: routes to the level-2 node at the A-3 Buñol junction find no route list
-    (state 9 → 6); our level-1 nodes there are split where the card has one;
-  - Tolosa 1.34×, Ronda 1.77× (Ronda: the card has the A-397 at class 1; the road class is functional and
-    does not follow from OSM tags).
+  `gen/gen_iberia.py`). On the 18-chunk bench built from the card (`cbench11`), all 56 trips finish (45/45 and
+  11/11), most within 0.8–1.2× the card's time. A level-1 link's `f2` now equals the sum of the `f2` of the members
+  in its `list 3` (junction-area `f1` bit-13 links are left out of `s3mem`), and level-2 `f2` outliers shrank against
+  `cbench10` (`<0.5×` 127 → 66, `>=2×` 96 → 46, `1.25–2×` 144 → 102). The full map is not built yet. Open (details
+  and pitfalls from `cbench12`–`cbench14` in `PLAN.md`):
+  - some level-2 links still have far too long (or short) `f2`; `344064:125` near Sant Cugat failed its course over
+    a 1.8 km non-member interchange gap and kept the card's `f2`;
+  - Buñol → Valencia 1.41× (level-1 route detours north via Llíria; incomplete level-1 copy nodes suspected),
+    Ronda 1.68× (detour plus `A-397` class: `primary A-3xx` calibrated ~100 % class 1 on the card), Tolosa 1.26×,
+    Girona → Vic 1.32×.
 - Open:
   - Some blocks drop real roads to keep the original block size. The fix is to resize blocks, which changes
     their keys in sections 1/2/3, in other tiles and in `map/*.tci`.
