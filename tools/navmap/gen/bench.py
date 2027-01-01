@@ -5,12 +5,18 @@ map where every block is generated (no seams with original blocks, which hide or
 full build.
 
 python bench.py init  <bench> <base work>          copy the base run's tree, plan and block moves (gen_iberia.py run)
+python bench.py init  <bench> card <plan.json>      start from the card's files instead, with that plan
 python bench.py gen   <bench> <cells> <n> [<n>...]  regenerate those chunks with the current code, in order, and
                                                     put their files into the bench tree (converter check included)
 python bench.py trips <bench> <trips file> [procs]  run the trips, one process each, and compare with the card
+python bench.py cardvals <trips file> <out> [procs] run the trips on the original card and write them with its values
 
 Trips file: one trip per line, `name:lon,lat>name:lon,lat [card resistance]`; `#` starts a comment.
 Chunks regenerated over neighbours built by older code: fine for local faults, so finish with a full build.
+Seams between chunks are another matter: a chunk takes the places of the level-1 nodes its neighbours store, so
+over an older build it inherits that build's seams (the A-23's level-2 node east of Jaca stayed split in two,
+450 m apart, however often chunks 51 and 52 were rebuilt). To test seams, start from the card and build a group of
+neighbouring chunks in plan order, as a full build does.
 """
 import sys, os, json, time, shutil, subprocess, pickle, re, ast
 from concurrent.futures import ThreadPoolExecutor
@@ -19,11 +25,15 @@ sys.path.insert(0, HERE)
 import gen_iberia
 
 
-def init(bench, base):
+def init(bench, base, plan=None):
     if os.path.exists(os.path.join(bench, 'tree')): sys.exit(bench + ' already has a tree')
     os.makedirs(bench, exist_ok=True)
-    shutil.copytree(os.path.join(base, 'tree'), os.path.join(bench, 'tree'))
-    for f in ('plan.json', 'moves.json'): shutil.copyfile(os.path.join(base, f), os.path.join(bench, f))
+    if base == 'card':
+        shutil.copyfile(plan, os.path.join(bench, 'plan.json')); gen_iberia.init_tree(bench)
+        json.dump([], open(os.path.join(bench, 'moves.json'), 'w'))
+    else:
+        shutil.copytree(os.path.join(base, 'tree'), os.path.join(bench, 'tree'))
+        for f in ('plan.json', 'moves.json'): shutil.copyfile(os.path.join(base, f), os.path.join(bench, f))
     json.dump(dict(base=os.path.abspath(base), at=time.strftime('%Y-%m-%d %H:%M')), open(os.path.join(bench, 'bench.json'), 'w'))
     print('bench ready:', bench)
 
@@ -69,13 +79,17 @@ def gen(bench, celldir, ns):
         print('chunk', n, 'ok in', round(time.time() - t0), 's; converter', ok[-1] if ok else conv.strip().splitlines()[-1:], stats, flush=True)
 
 
-def trips(bench, path, procs=2):
-    rnw = gen_iberia.tree_rnw(bench); rows = []
+def read_trips(path):
+    rows = []
     for line in open(path):
         line = line.split('#')[0].strip()
         if not line: continue
         parts = line.split(); rows.append((parts[0], float(parts[1]) if len(parts) > 1 else None))
-    env = dict(os.environ, OPELNAVI_RNW=rnw, PYTHONHASHSEED='0')
+    return rows
+
+
+def run_trips(rows, env, procs):
+    """[(row, result dict or None, error lines)] in the order of rows"""
     def one(row):
         # one process per trip: a failed trip can leave the emulator in a state that breaks the next one
         p = subprocess.run([sys.executable, os.path.join(HERE, 'ibe_trips.py'), row[0]], env=env, capture_output=True, text=True)
@@ -83,9 +97,25 @@ def trips(bench, path, procs=2):
         if not m: return row, None, (p.stdout + p.stderr).strip().splitlines()[-1:]
         try: return row, ast.literal_eval(m[-1][m[-1].index('{'):]), None
         except Exception as e: return row, None, [repr(e)]
-    t0 = time.time(); res = []
     with ThreadPoolExecutor(procs) as ex:
-        for row, r, err in ex.map(one, rows): res.append((row, r, err))
+        return list(ex.map(one, rows))
+
+
+def cardvals(path, out, procs=2):
+    """the same trips on the original card (OPELNAVI_RNW unset): writes them with the card's resistance"""
+    env = {k: v for k, v in os.environ.items() if k != 'OPELNAVI_RNW'}; env['PYTHONHASHSEED'] = '0'
+    res = run_trips([(t, None) for t, c in read_trips(path)], env, procs)
+    with open(out, 'w') as f:
+        for (trip, _), r, err in res:
+            rs = ((r or {}).get('summary') or {}).get('resistance')
+            f.write(f'{trip} {rs}\n' if rs else f'# no card route ({(r or {}).get("states") or err}): {trip}\n')
+    print(sum(1 for _, r, _ in res if ((r or {}).get('summary') or {}).get('resistance')), 'of', len(res), 'trips with a card route; written to', out)
+
+
+def trips(bench, path, procs=2):
+    rnw = gen_iberia.tree_rnw(bench); rows = read_trips(path)
+    env = dict(os.environ, OPELNAVI_RNW=rnw, PYTHONHASHSEED='0')
+    t0 = time.time(); res = run_trips(rows, env, procs)
     ok = 0
     for (trip, card), r, err in res:
         name = re.sub(r':[-0-9.,]+', '', trip)
@@ -101,7 +131,8 @@ def trips(bench, path, procs=2):
 
 if __name__ == '__main__':
     cmd = sys.argv[1]
-    if cmd == 'init': init(sys.argv[2], sys.argv[3])
+    if cmd == 'init': init(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else None)
     elif cmd == 'gen': gen(sys.argv[2], sys.argv[3], [int(x) for x in sys.argv[4:]])
     elif cmd == 'trips': trips(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 2)
+    elif cmd == 'cardvals': cardvals(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 2)
     else: sys.exit(__doc__)

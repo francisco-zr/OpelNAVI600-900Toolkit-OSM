@@ -63,9 +63,10 @@ class Detail:
                 out += [(metres(s.pos[n], p), n) for n in s.grid.get((gx, gy), [])]
         return sorted(x for x in out if x[0] <= r)
 
-    def path(s, starts, ends, guide, maxdev=600.0):
+    def path(s, starts, ends, guide, maxdev=600.0, banned=frozenset()):
         """cheapest walk over detail links from starts {node: cost} to ends {node: cost}; a link costs its length,
-        weighted by how far it lies from the guide polyline. Returns [(link id, reversed)] or None"""
+        weighted by how far it lies from the guide polyline; banned links are not used. Returns [(link id, reversed)]
+        or None"""
         dev = {}; L = s.links
         def cost(i):
             if i not in dev:
@@ -80,6 +81,12 @@ class Detail:
             if done and c > done[0]: break
             for i, e in s.by_node[n]:
                 if L[i]['f1'] & (0x10 if e else 0x20): continue            # one-way: 0x10 forward only, 0x20 backward only
+                if i in banned: continue
+                # no service roads (f1 bit 10): 3 of 243,460 level-1 members on the card. A level-2 node on one carriageway
+                # of the A-23 near Nueno, where the card's dual road ended and OSM's motorway goes on: the northbound
+                # course left it over a 432 m service road to the other carriageway, which went onto level 1 and made
+                # the A-23 northbound cost 35 times the card's (the wider ends reach the other carriageway instead)
+                if L[i]['f1'] & 0x400: continue
                 w = cost(i)
                 if w is None: continue
                 m = L[i]['a'] if e else L[i]['b']
@@ -94,6 +101,34 @@ class Detail:
         while n in prev:
             p, i, rev = prev[n]; out.append((i, rev)); n = p
         return out[::-1]
+
+    def diag(s, guide, r=150.0, maxdev=2000.0):
+        """why a course failed (L2_DIAG): how far along the guide the walk gets from the start nodes"""
+        st = [n for d, n in s.near(guide[0], r)]; en = {n for d, n in s.near(guide[-1], r)}
+        if not st: return 'no node within %d m of the start %s' % (r, guide[0])
+        if not en: return 'no node within %d m of the end %s' % (r, guide[-1])
+        seen = set(st); q = list(st); L = s.links; blocked = collections.Counter()
+        while q:
+            n = q.pop()
+            for i, e in s.by_node[n]:
+                if L[i]['f1'] & (0x10 if e else 0x20): blocked['one-way'] += 1; continue
+                if L[i]['f1'] & 0x400: blocked['service road'] += 1; continue
+                pts = sample(L[i]['pts'], 25.0)
+                if sum(fringe.poly_dist_many(pts, guide)) / len(pts) > maxdev: blocked['off the guide'] += 1; continue
+                m = L[i]['a'] if e else L[i]['b']
+                if m not in seen: seen.add(m); q.append(m)
+            for d, m in s.jumps(n):
+                if m not in seen: seen.add(m); q.append(m)
+        if seen & en: return 'reachable within %d m of the guide (failed only with the narrower tries)' % maxdev
+        best = min(seen, key=lambda n: metres(s.pos[n], guide[-1]))
+        # how far along the guide the walk got
+        gl = [0.0]
+        for a, b in zip(guide, guide[1:]): gl.append(gl[-1] + metres(a, b))
+        far = max(seen, key=lambda n: gl[min(range(len(guide)), key=lambda q: metres(guide[q], s.pos[n]))])
+        qf = min(range(len(guide)), key=lambda q: metres(guide[q], s.pos[far]))
+        return 'stuck: %d nodes reached, nearest to the end %.0f m away at %s; furthest along the guide %.0f of %.0f m at %s; %s' % (
+            len(seen), metres(s.pos[best], guide[-1]), tuple(round(x, 5) for x in s.pos[best]), gl[qf], gl[-1],
+            tuple(round(x, 5) for x in s.pos[far]), dict(blocked))
 
     def jumps(s, n, r=80.0):
         if n not in s._jumps:
@@ -263,10 +298,12 @@ def split(links, pts, node_at, near_r=40.0, node_r=20.0):
     return out, n
 
 
-def plan(P2, targets, links, by_node, pos, log=print):
+def plan(P2, targets, links, by_node, pos, log=print, kept_groups=None):
     """the detail course of every level-2 link in targets, over the new detail network.
     Returns dict(owners={(L2 block, k): dict(fw=[(i, rev)], bw=...)}, force=set of detail links, ends=set of nodes):
-    force/ends must become level-1 links/nodes. A link id None in a course is a jump (see Detail.path)."""
+    force/ends must become level-1 links/nodes. A link id None in a course is a jump (see Detail.path).
+    kept_groups: {detail link: (key, carriageway flag 0/0x2000/0x4000)} for the members of kept original level-1
+    links and instances (one key per link), which stay whole."""
     net = Detail(links, by_node, pos)
     owners = {}; stats = collections.Counter(); failed = set()
     # The courses of the level-2 links that meet at a level-2 node must meet at one detail node: the radio steps
@@ -286,40 +323,97 @@ def plan(P2, targets, links, by_node, pos, log=print):
                 if n not in got and n in s_pos: got[n] = 10 * metres(s_pos[n], p)
         return got
     s_pos = pos
-    def course(g, sp, ep, dirs, hs=None, he=None):
+    kept_groups = kept_groups or {}
+    glen = collections.Counter()
+    for i, kf in kept_groups.items(): glen[kf] += links[i]['len']
+    def partial_kept(res):
+        """kept level-1 links a course runs over only in part: less than three quarters of the length of the members
+        on the carriageways it uses and the shared ones (flag 0). A dual carriageway's kept link lists both
+        carriageways (member flags 0x2000 and 0x4000) and a course in one direction runs over one; counted over both,
+        every dual kept link was partial, the course was planned again without it and went over local roads (level-2
+        link 196608:153 at Andoain: 3.4 km beside the A-15, card 1.4 km). By length, not by member: a course can jump
+        over a short member at a kept node (Detail.path) and still runs the whole link."""
+        out = set()
+        for c in res.values():
+            got = collections.Counter()
+            for i, r in (c or []):
+                if i is not None and i in kept_groups: got[kept_groups[i]] += links[i]['len']
+            for k in {k for k, f in got}:
+                need = {f for kk, f in got if kk == k} | {0}
+                if sum(got[(k, f)] for f in need) < 0.75 * sum(glen[(k, f)] for f in need): out.add(k)
+        return out
+    def course(g, sp, ep, dirs, hs=None, he=None, banned=frozenset()):
         # the end points: nodes within 40 m, else within 150 m (a level-2 node at a grade-separated junction can
         # lie away from every OSM node); the guide: within 600 m, else 2 km (an old course across a new road layout)
         res = {}
-        tries = ([('hub', 600.0)] if hs or he else []) + [(40, 600.0), (150, 600.0), (150, 2000.0)]
+        # Last, ends within 400 m: at a grade-separated junction one carriageway can pass the level-2 node 200 m
+        # away (the N-I at Andoain, level-2 link 196608:147: its course against the link found no node within
+        # 150 m of the end, the link lost every member and Tolosa's N-I links had no level-2 parent; Tolosa ->
+        # Donostia went round by Zarautz).
+        tries = ([('hub', 600.0)] if hs or he else []) + [(40, 600.0), (150, 600.0), (150, 2000.0), (400, 2000.0)]
         for r, dev in tries:
             if r == 'hub':        # only the nodes the earlier courses used there (at an end that has some)
                 # distinct costs: the heap compares nodes (ints and tuples) on equal costs
                 st = {n: 1e-3 * q for q, n in enumerate(sorted((n for n in hs if n in s_pos), key=str))} if hs else ends_at(sp or g[0], 40, None)
                 en = {n: 1e-3 * q for q, n in enumerate(sorted((n for n in he if n in s_pos), key=str))} if he else ends_at(ep or g[-1], 40, None)
             else: st = ends_at(sp or g[0], r, hs); en = ends_at(ep or g[-1], r, he)
+            # a short level-2 link (56 m west of Zarautz): the nodes around its two ends are the same ones, the walk
+            # from them is empty and the retry without them had no end left. Each node belongs to the end it is nearer.
+            pa_, pb_ = sp or g[0], ep or g[-1]
+            if set(st) & set(en):
+                near_a = lambda n: metres(s_pos[n], pa_) <= metres(s_pos[n], pb_)
+                st2 = {n: c for n, c in st.items() if near_a(n)}; en2 = {n: c for n, c in en.items() if not near_a(n)}
+                if st2 and en2: st, en = st2, en2
             for dr in dirs:
                 if res.get(dr) is not None: continue
                 s0, e0, gg = (st, en, g) if dr == 'fw' else (en, st, g[::-1])
-                p = net.path(s0, e0, gg, maxdev=dev)
-                if p == []: p = net.path(s0, {n: c for n, c in e0.items() if n not in s0}, gg, maxdev=dev)
+                p = net.path(s0, e0, gg, maxdev=dev, banned=banned)
+                if p == []: p = net.path(s0, {n: c for n, c in e0.items() if n not in s0}, gg, maxdev=dev, banned=banned)
                 res[dr] = p
             if all(res.get(dr) is not None for dr in dirs):
                 if r == 'hub': stats['level-2 course at the nodes of the other courses there'] += 1
                 break
             if r != 'hub': stats['level-2 course retried (wider ends or guide)'] += 1
         return res
+    # A kept level-1 link keeps its ends (its outer instances do): a level-2 course over only part of its members
+    # cannot list it. It listed the whole link (the card's 84 m trunk link at Elgoibar, level-2 link 196608:80, came
+    # out 4.6 km long over the motorway's kept link) and took the kept link's level-2 parent from the level-2 link
+    # that really owns it. Such a course is planned again without those kept links, and kept if that fails.
+    DBG = [False]
+    def show(c):
+        return [(i, links[i]['tags'].get('highway'), links[i]['tags'].get('ref'), round(links[i]['len']), kept_groups.get(i),
+                 tuple(round(v, 4) for v in links[i]['pts'][0]), tuple(round(v, 4) for v in links[i]['pts'][-1])) if i is not None else 'jump' for i, r in (c or [])]
+    def course_whole(g, sp, ep, dirs, hs=None, he=None):
+        res = course(g, sp, ep, dirs, hs, he)
+        if DBG[0]:
+            for dr in dirs: log('L2_DEBUG course', dr, 'ends', sp, ep, 'hubs', hs, he, show(res.get(dr)))
+            log('L2_DEBUG partial kept', partial_kept(res) if all(res.get(dr) is not None for dr in dirs) else None)
+            for dr in dirs:
+                got = collections.Counter(kept_groups[i] for i, r in (res.get(dr) or []) if i is not None and i in kept_groups)
+                log('L2_DEBUG groups', dr, [(kf, n, round(glen[kf])) for kf, n in sorted(got.items(), key=str)])
+        if any(res.get(dr) is None for dr in dirs): return res
+        part = partial_kept(res)
+        if not part: return res
+        ban = frozenset(i for i, (k, f) in kept_groups.items() if k in part)
+        res2 = course(g, sp, ep, dirs, hs, he, banned=ban)
+        if all(res2.get(dr) is not None for dr in dirs) and not partial_kept(res2):
+            stats['level-2 course moved off part of a kept level-1 link'] += 1; return res2
+        stats['level-2 course over part of a kept level-1 link (no other course)'] += 1
+        return res
     def first_last(c):
         st = steps(c, links); xs = [x for x in st if x[0] is not None]
         return (xs[0][2], xs[-1][3]) if xs else (None, None)
     for t in sorted(targets, key=lambda t: (t.get('cls', 7), t['key'])):
         g = t['guide']; b, k = t['key']
+        DBG[0] = os.environ.get('L2_DEBUG') == '%d:%d' % (b[1], k)
+        if DBG[0]: log('L2_DEBUG target', b, k, 'guide', [tuple(round(v, 4) for v in p) for p in g], 'runs', [r[0] if r[0] == 'keep' else (r[0], r[2], r[3]) for r in t.get('runs') or []])
         if t.get('runs'):
             runs = []; ok = True
             for r in t['runs']:
                 if r[0] == 'keep': runs.append(r); continue
                 _, gr, sp, ep = r
                 if not gr: ok = False; break
-                res = course(gr, sp, ep, t['dirs'])
+                res = course_whole(gr, sp, ep, t['dirs'])
                 if any(res[dr] is None for dr in t['dirs']): ok = False; break
                 runs.append(('new', res.get('fw'), res.get('bw')))
             if not ok:
@@ -333,7 +427,7 @@ def plan(P2, targets, links, by_node, pos, log=print):
             continue
         if not g: stats['level-2 link with an unreadable member'] += 1; continue
         ka, kb = (nkey(x) for x in (t.get('nodes') or (None, None)))
-        res = course(g, None, None, t['dirs'], used.get(ka), used.get(kb))
+        res = course_whole(g, None, None, t['dirs'], used.get(ka), used.get(kb))
         for dr in t['dirs']:
             if res.get(dr):
                 f_, l_ = first_last(res[dr])
@@ -342,6 +436,13 @@ def plan(P2, targets, links, by_node, pos, log=print):
         if any(res[dr] is None for dr in t['dirs']):
             stats['level-2 link without a course'] += 1; log('  level 2: no course for', b[1], k, [dr for dr in t['dirs'] if res[dr] is None],
                                                               'ends near', len(net.near(g[0], 150)), len(net.near(g[-1], 150)))
+            if os.environ.get('L2_DIAG'):
+                for dr in t['dirs']:
+                    if res[dr] is None: log('    ', dr, net.diag(g if dr == 'fw' else g[::-1]))
+                if os.environ.get('L2_DIAG') == 'dump':
+                    import pickle
+                    pickle.dump(dict(links=links, by_node=by_node, pos=pos, t=t, hs=used.get(ka), he=used.get(kb)),
+                                open('l2diag_%d_%d.pkl' % (b[1], k), 'wb'), protocol=4)
             failed.add((b, k)); continue
         owners[(b, k)] = dict(fw=res.get('fw'), bw=res.get('bw'), guide=g)
         stats['level-2 links with a new course'] += 1
@@ -422,8 +523,8 @@ def build(card, P2, owners, links, l1links, l1of, l1num, l1f2, inst1, stats, sim
         fw = to_level1(fwc, links, l1links, l1of, stats) if fwc is not None else None
         bw = to_level1(bwc, links, l1links, l1of, stats) if bwc is not None else None
         bwR = [(j, not r) for j, r in bw[::-1]] if bw is not None else None
-        if fw is None: return [(j, r, 0) for j, r in bwR]                 # one-way against the link: listed in its direction
-        if bwR is None or fw == bwR: return [(j, r, 0) for j, r in fw]
+        if fw is None: return once([(j, r, 0) for j, r in bwR])           # one-way against the link: listed in its direction
+        if bwR is None or fw == bwR: return once([(j, r, 0) for j, r in fw])
         # a divided road: the forward carriageway's level-1 links carry 0x2000, the other's 0x4000
         seq = []; pi = pj = 0
         for ci, cj in lcs(fw, bwR) + [(len(fw), len(bwR))]:
@@ -431,7 +532,20 @@ def build(card, P2, owners, links, l1links, l1of, l1num, l1f2, inst1, stats, sim
             if ci < len(fw): seq.append((*fw[ci], 0))
             pi, pj = ci + 1, cj + 1
         stats['level-2 links over divided roads'] += 1
-        return seq
+        return once(seq)
+    def once(seq):
+        # a level-1 link is listed once (a course that crossed one twice listed 0x4001 twice, and its length twice)
+        seen = set(); out = []
+        for x in seq:
+            if x[0] in seen: stats['level-1 link a level-2 course crossed twice (listed once)'] += 1; continue
+            seen.add(x[0]); out.append(x)
+        return out
+    # A level-2 link's f2 adds up the members of all its instances (owner and copies) but those on the second
+    # carriageway (0x4000) and level-1 copy instances (0x400, externals included): the copy's length is its
+    # owner's, listed by another instance. On the card this gives 5538 of 5541 level-2 links (without leaving out
+    # copies 4703); counted, the C-32 link 1540096:51, whose copy lists the level-1 copy of the owner's member,
+    # came out twice its length.
+    def counted(t): return not t & 0x4000 and not t & 0x400
     def kept_f2(m, t):
         try: return card.model(*m)['s5'][(t & 0x3ff) - 1][2]
         except Exception: return 0
@@ -443,7 +557,25 @@ def build(card, P2, owners, links, l1links, l1of, l1num, l1f2, inst1, stats, sim
             try: M2 = card.model(*tb)
             except Exception: return 0
         ks = [card.key_block(hd[:8]) for hd, tl, pay in M2['s2']]
-        return sum(kept_f2(ks[ci - 1], t) for t, ci in members(M2['s5'][tk - 1]) if 1 <= ci <= len(ks) and not t & 0x4000)
+        return sum(kept_f2(ks[ci - 1], t) for t, ci in members(M2['s5'][tk - 1]) if 1 <= ci <= len(ks) and counted(t))
+    # the members of every rebuilt instance first: a level-2 link's length adds up the parts of all its instances
+    # (owner and copies each list the members in their own level-2 block's area), so no instance may read another
+    # one's old member numbers, which name other links in the regenerated main blocks
+    parts_of = {}
+    for (b, k), o in sorted(owners.items()):
+        if o.get('fail'): continue
+        l = out[b]['s5'][k - 1]
+        if o.get('runs'): parts = [r if r[0] == 'keep' else ('new', seq_of(r[1], r[2])) for r in o['runs']]
+        else: parts = [('new', seq_of(o['fw'], o['bw']))]
+        parts_of[(b, k)] = parts
+        seq = [x for r in parts if r[0] == 'new' for x in r[1]]
+        # its part: the members it lists, those in its own level-2 block's area. A course runs between the level-2
+        # link's nodes, so the owner's and a copy's rebuilt courses are the same whole course: counting each whole,
+        # the A-3 between Requena and Buñol (owner 524288:307 and its copy) came out 39 km long instead of 15, and
+        # the radio went round by Utiel to reach Requena from Valencia.
+        own_ = set(kids[b])
+        newf2[(b, k)] = (sum(l1f2(j) for j, r, fl in seq if counted(fl | l1num[j][1]) and l1num[j][0] in own_)
+                         + sum(kept_f2(m, t) for r in parts if r[0] == 'keep' for m, t in r[1] if counted(t) and m in own_))
     for (b, k), o in sorted(owners.items()):
         M = out[b]; l = M['s5'][k - 1]
         if o.get('fail'):
@@ -456,23 +588,39 @@ def build(card, P2, owners, links, l1links, l1of, l1num, l1f2, inst1, stats, sim
             else: L.pop(3, None)
             M['s5'][k - 1] = (l[0], l[1], l[2], l[3], sum(1 << x for x in L), L)
             continue
-        if o.get('runs'):         # members in other main blocks kept, the runs in ours rebuilt
-            parts = [r if r[0] == 'keep' else ('new', seq_of(r[1], r[2])) for r in o['runs']]
-            stats['level-2 members kept (main blocks not regenerated here)'] += sum(len(r[1]) for r in parts if r[0] == 'keep')
-        else: parts = [('new', seq_of(o['fw'], o['bw']))]
+        parts = parts_of[(b, k)]        # runs: members in other main blocks kept, the runs in ours rebuilt
+        own_k = set(kids[b])
+        if o.get('runs'): stats['level-2 members kept (main blocks not regenerated here)'] += sum(len(r[1]) for r in parts if r[0] == 'keep')
         seq = [x for r in parts if r[0] == 'new' for x in r[1]]
-        newf2[(b, k)] = (sum(l1f2(j) for j, r, fl in seq if fl != 0x4000)
-                         + sum(kept_f2(m, t) for r in parts if r[0] == 'keep' for m, t in r[1] if not t & 0x4000))
-        # the link's length: all its owner and copy parts (the others as they are)
-        grp = [(b, k)] + [(nb(b, ni), t & 0x3ff) for t, ni in fringe.entries(l[5]) if not t & 0x1c00 or (t & 0xc00) == 0x800]
+        # the link's length: all its owner and copy parts (list 4 flags: owner 0, copy 0x400; externals, which
+        # carry 0x800 or 0x1000 as well, list no course of their own). With only the owner's part, the level-2 link
+        # over the A-22 east of Huesca, whose course lies in two level-2 blocks' areas, was 4 km long instead of 13.
+        # Every owner and copy counts, rebuilt ones with their new members and the others with the card's: as only
+        # level-1 owners count (counted), no level-1 link is counted twice. Counting only rebuilt copies, the level-2
+        # link 425984:43 east of Lleida, whose owner lists level-1 copies and whose copy (not rebuilt) the owners,
+        # came out 590 m long instead of 17 km.
+        grp = [(b, k)] + [(nb(b, ni), t & 0x3ff) for t, ni in fringe.entries(l[5]) if t & 0x1c00 in (0, 0x400)]
         grp = [(tb, tk) for tb, tk in grp if tb is not None]
         kinds = {}
         for tb, tk in grp:
             M2 = out.get(tb)
             try: M2 = M2 or card.model(*tb); kinds[(tb, tk)] = M2['s5'][tk - 1][0] >> 13
             except Exception: kinds[(tb, tk)] = None
-        f2 = min(0xffff, sum(part_f2(tb, tk) for tb, tk in grp if kinds[(tb, tk)] in (0, 4, 6)))
+        # and the course's level-1 links in areas where the link has no instance (no instance lists them)
+        def kids_of(tb):
+            if tb in kids: return kids[tb]
+            try: return [card.key_block(hd[:8]) for hd, tl, pay in card.model(*tb)['s2']]
+            except Exception: return []
+        inst_area = {m for tb, tk in grp if kinds[(tb, tk)] in (0, 4, 6) for m in kids_of(tb)}
+        unlisted = sum(l1f2(j) for j, r, fl in seq if fl != 0x4000 and l1num[j][0] not in inst_area)
+        if unlisted: stats['level-2 course parts in areas without an instance (counted)'] += 1
+        f2 = min(0xffff, sum(part_f2(tb, tk) for tb, tk in grp if kinds[(tb, tk)] in (0, 4, 6)) + unlisted)
+        # list 2 of a level-1 link names the level-2 link in its own main block's level-2 block: only the
+        # instance whose area holds it can give the number. Set from every instance's whole course (owner and
+        # copies each get the whole), the A-3 links east of Requena took their copy's number in the neighbouring
+        # level-2 block, which in their own block is a link near Teruel.
         for j, r, fl in seq:
+            if l1num[j][0] not in own_k: continue
             v = k | (0x8000 if r else 0)
             if par.setdefault(j, v) != v: stats['level-1 link in two level-2 links'] += 1
         def entries(blk):
@@ -600,6 +748,18 @@ def dual_links(owners, links, by_node, sub, l1cand, pos, stats):
                 a, b = fp[0][2], fp[-1][3]
                 if bp[0][2] != a: alias[bp[0][2]] = a
                 if bp[-1][3] != b: alias[bp[-1][3]] = b
+                # A junction left inside the link (two junctions of one carriageway nearest to the same node of the
+                # other, so the cuts could not follow both) joins the nearer end: a link is entered only at its ends.
+                # Near Marbella an exit left the second carriageway 300 m after the one the cut took, and the level-1
+                # roads behind it could be left but not reached.
+                for q in fcut:
+                    if a0 < q < a1:
+                        n = fs[q][2]; alias[n] = a if metres(pos[n], pos[a]) <= metres(pos[n], pos[b]) else b
+                        stats['level-1 junctions inside a link over both carriageways joined to its end'] += 1
+                for q in bcut:
+                    if b0 < q < b1:
+                        n = bs[q][2]; alias[n] = a if metres(pos[n], pos[a]) <= metres(pos[n], pos[b]) else b
+                        stats['level-1 junctions inside a link over both carriageways joined to its end'] += 1
                 out.append(dict(members=mem, flags=[0x2000] * len(fp) + [0x4000] * len(bp), a=a, b=b,
                                 main=sub[links[fp[0][0]]['blk']], dual=True))
             used |= own; stats['level-2 divided stretches joined'] += 1
@@ -607,7 +767,7 @@ def dual_links(owners, links, by_node, sub, l1cand, pos, stats):
     return out, alias
 
 
-def junction_alias(owners, targets, links, by_node, sub, pos, alias, fixed, stats, maxd=2500.0):
+def junction_alias(owners, targets, links, by_node, sub, pos, alias, fixed, stats, maxd=2500.0, node_main=None):
     """One level-1 node per level-2 node, as on the card.
     On the card every member chain of the level-2 links at a level-2 node ends at one level-1 node (596 of 596 in
     Catalonia), even at a grade-separated junction, where no detail node joins the roads: there the member lists
@@ -619,6 +779,8 @@ def junction_alias(owners, targets, links, by_node, sub, pos, alias, fixed, stat
     (the end nearest the level-2 node). Level-1 links between two joined ends become loops (the interchange)
     and are left out of level 1 (gen_region drops them).
     fixed: ends of level-1 links built already (kept, both carriageways): they can take others, not be joined.
+    node_main: level-1 nodes that are no detail node (a kept link's end at the card's node) -> their main block
+    (None: on a main border).
     Works on level-1 nodes (alias applied). Returns {level-1 node: level-1 node it joins}."""
     nodes = {t['key']: t.get('nodes') or (None, None) for t in targets}
     ends = collections.defaultdict(set)       # level-2 node -> course end nodes
@@ -647,7 +809,8 @@ def junction_alias(owners, targets, links, by_node, sub, pos, alias, fixed, stat
                 if p is None or n is None or metres(pos[n], p) > maxd: continue
                 ends[nkey(p)].add(alias.get(n, n))
     def main_of(n):
-        ms = {sub[links[i]['blk']] for i, e in by_node[n]}
+        if node_main and n in node_main: return node_main[n]
+        ms = {sub[links[i]['blk']] for i, e in by_node.get(n, ())}
         return next(iter(ms)) if len(ms) == 1 else None
     out = {}; got = collections.Counter()
     for k in sorted(ends):
@@ -657,8 +820,14 @@ def junction_alias(owners, targets, links, by_node, sub, pos, alias, fixed, stat
         if not cand: got['level-2 node ends not joined (all on a main border)'] += 1; continue
         rep = min(cand, key=lambda n: (n not in fixed, metres(pos[n], p), str(n)))
         m = main_of(rep)
-        join = [n for n in ns if n != rep and main_of(n) == m and n not in fixed]
-        got['level-2 node ends not joined (other main block or fixed)'] += len(ns) - 1 - len(join)
+        # Ends in another main block join too: the level-1 node is then on the border of both main blocks, each
+        # holding its own links there (on the card the level-2 node at Huesca's A-23/A-22 junction is such a node
+        # of two main blocks). Left apart, the courses ended 800 m from each other in the two blocks and the radio
+        # could not step from the A-23's level-2 link to the A-22's at Huesca: it drove on 10 km, turned and
+        # came back (Jaca -> Huesca 6 times the card's cost).
+        join = [n for n in ns if n != rep and n not in fixed]
+        got['level-2 node ends not joined (fixed)'] += len(ns) - 1 - len(join)
+        got['course ends joined from another main block'] += sum(1 for n in join if main_of(n) != m)
         if not join: continue
         for n in join: out[n] = rep
         got['level-2 nodes with course ends joined into one level-1 node'] += 1; got['course ends joined'] += len(join)

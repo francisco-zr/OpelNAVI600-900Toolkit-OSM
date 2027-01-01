@@ -280,3 +280,35 @@ def patch_list4(b, old, new):
         if len(used[(lo, 4 * lc)]) > 1 or any(r != (lo, 4 * lc) and r[0] < lo + 4 * lc and lo < r[0] + r[1] for r in used): return None
         b[lo:lo + 4 * lc] = c
     return bytes(b)
+
+
+def counts8(M):
+    """The counts of section 0 record type 8 for the links and nodes of model M: (nodes, own links, shape points,
+    kind 6/7 links, 0). Checked against all 352 road blocks of the three Tortosa files:
+      [1] links of kind 0 (f0 >> 13; they come first, numbered 1..n);
+      [2] shape points: list 1 entries (2 bytes) + list 5 entries (4 bytes) over all links;
+      [3] links of kind 6 or 7.
+    The positioning map library sizes its copy of the cluster from [1]-[3] (ldb_u32GetClusterSize 0x56b458: one
+    0x24-byte record per own link), so a block with more links than the record says is read past its end.
+    [0] is not read there; it is the number of leading nodes whose arms all lie on links of kind 0 or 7 (exact on
+    287 of the 352 blocks, close on the others)."""
+    s5 = M['s5']; kind = [e[0] >> 13 for e in s5]
+
+    def ok(a): return 0 < (a & 0x3ff) <= len(s5) and kind[(a & 0x3ff) - 1] in (0, 7)
+    n0 = 0
+    for e in M['s4']:
+        if not all(ok(a) for a in (e[4] or [])): break
+        n0 += 1
+    n1 = next((i for i, k in enumerate(kind) if k != 0), len(kind))
+    pts = sum(len(e[5].get(1, b'')) // 2 + len(e[5].get(5, b'')) // 4 for e in s5)
+    return n0, n1, pts, sum(1 for k in kind if k in (6, 7)), 0
+
+
+def set_counts8(M):
+    """Rewrite section 0 record type 8 of model M from its links and nodes (counts8), keeping its length."""
+    s0 = M.get('s0')
+    if not s0: return
+    for i, (ty, pay) in enumerate(s0):
+        if ty == 8 and len(pay) >= 8:
+            v = counts8(M); n = len(pay) // 2
+            s0[i] = (ty, struct.pack('<%dH' % n, *(list(v) + [0] * n)[:n]) + pay[2 * n:])

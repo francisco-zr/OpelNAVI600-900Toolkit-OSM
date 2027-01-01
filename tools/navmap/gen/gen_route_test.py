@@ -90,6 +90,20 @@ def path_cost(path):
     return c - link_cost(path[-1][0]) + dest_cost(path[-1][0])
 
 
+# The radio's search compares two ways to a link first by a count of crossings and only then by cost (0x2a266c):
+# the fewer crossings, the better, whatever the cost. The search core (0x2f9200-0x2f9420) counts, capped at 3,
+# the steps between a restricted link (f1 bits 10-11: service road, pedestrian street; or a restricting attribute)
+# and an unrestricted one, and, between links of the same kind, the steps into or out of class 7. So the radio
+# does not leave the streets for a service road and come back, even where that is faster.
+LEXI = os.environ.get('LEXI') != '0'
+
+
+def crossing(i, j):
+    a, b = links[i], links[j]
+    if a['f1'] & 0xc00 != b['f1'] & 0xc00: return 1
+    return 1 if (a['f0'] & 7 == 7) != (b['f0'] & 7 == 7) else 0
+
+
 def in_chain(state, link, prev):
     while state:
         if state[0] == link: return True
@@ -107,10 +121,10 @@ def route(i0, it, d0=None, blocks=None):
     pq = []; best = {}
     for fw in (True, False):
         if d0 is not None and fw != d0: continue
-        if can(links[i0], fw): heapq.heappush(pq, (link_cost(i0), i0, fw, None))
+        if can(links[i0], fw): heapq.heappush(pq, (0, link_cost(i0), i0, fw, None))
     prev = {}
     while pq:
-        c, i, fw, pr = heapq.heappop(pq)
+        x, c, i, fw, pr = heapq.heappop(pq)
         if (i, fw) in best: continue
         best[(i, fw)] = c; prev[(i, fw)] = pr
         if i == it:
@@ -124,7 +138,7 @@ def route(i0, it, d0=None, blocks=None):
             if (i, e_in, j, e) in BANS.get(n, ()): continue
             if blocks is not None and links[j]['blk'] not in blocks and not any(c in blocks for c in COPIES.get(j, ())): continue
             if j != i and in_chain((i, fw), j, prev): continue
-            heapq.heappush(pq, (c + turn_cost(n, i, e_in, j, e) + link_cost(j), j, fw2, (i, fw)))
+            heapq.heappush(pq, (min(3, x + crossing(i, j)) if LEXI else 0, c + turn_cost(n, i, e_in, j, e) + link_cost(j), j, fw2, (i, fw)))
     return None, None
 
 

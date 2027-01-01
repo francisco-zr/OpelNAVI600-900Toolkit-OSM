@@ -23,15 +23,45 @@ from guide_emu import Guidance, PROPS
 A = (0.52288, 40.80712); B = (0.52420, 40.81115)   # Estació de Tortosa -> Hospital Verge de la Cinta
 
 
+def resolve_links(g, elems):
+    """Route elements (0x74 bytes) -> [(link key, reverse)] on graph g (the card's or a generated one), as
+    rcalc_geo.resolve_elems does on the card graph: link number +0, end point in travel direction +0x24; among
+    the links ending there, the one starting where the previous ended. Elements with no detail link of g there
+    (main-road level, level markers) are skipped."""
+    import struct
+    K32 = 360 / 2 ** 32
+    by_no = {}
+    for k in g['links']: by_no.setdefault(k[2], []).append(k)
+    pos = g['pos']
+
+    def ends(k):
+        l = g['links'][k]; sh = l['shape'] or [pos[l['a']], pos[l['b']]]; return sh[0], sh[-1]
+
+    def dist(p, q):
+        return (((p[0] - q[0]) * 111320 * math.cos(math.radians(p[1]))) ** 2 + ((p[1] - q[1]) * 110540) ** 2) ** 0.5
+    out = []; prev = None
+    for e in elems:
+        if struct.unpack_from('<I', e, 4)[0] == 0: prev = None; continue          # level change marker
+        lnk, = struct.unpack_from('<H', e); no, rev = lnk & 0x7fff, bool(lnk & 0x8000)
+        lon, lat = struct.unpack_from('<ii', e, 0x24); p = (lon * K32, lat * K32)
+        best = (1e9, None)
+        for k in by_no.get(no, ()):
+            a, b = ends(k); d = dist(p, a if rev else b)
+            if d > 10: continue
+            score = d + (0 if prev is None or dist(prev, b if rev else a) < 10 else 1000)
+            if score < best[0]: best = (score, k)
+        if best[1] is None: prev = None; continue
+        out.append((best[1], rev)); prev = p
+    return out
+
+
 def route_locations(g, keys, r, frac=0.5):
     """Spot locations along route r (radio_route's result), one per detail link of the route, at frac of its
     length in travel direction: [(link id, reverse, location)], for pos_emu's set_position (the car driving the
     route). Main-road (level 1) elements are skipped: positions are on detail links."""
-    import rcalc_geo as G
     out = []
-    for k, rev, lv in G.resolve_elems(r['route'])[0]:
-        if lv or k not in g['links']: continue
-        sh = g['links'][k]['shape']; sh = sh[::-1] if rev else sh
+    for k, rev in resolve_links(g, r['route']):
+        l = g['links'][k]; sh = l['shape'] or [g['pos'][l['a']], g['pos'][l['b']]]; sh = sh[::-1] if rev else sh
         seg = [((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 for (x1, y1), (x2, y2) in zip(sh, sh[1:])]
         want = frac * sum(seg); where = sh[-1]; p1, p2 = sh[-2], sh[-1]
         for (p1, p2), d in zip(zip(sh, sh[1:]), seg):
@@ -63,10 +93,12 @@ def to_rif(ri, sends, log, what):
     return out
 
 
-def chain(a, b, log=print, position=False):
+def chain(a, b, log=print, position=False, graph=None, keys=None, links=(None, None)):
     """position: the car is placed at a first (pos_emu: posfi SetPositionByLocation, matched NavPosition to RIF)
-    and the trip starts at the vehicle position (TripStatus 'tracked'); the Positioning object is ri.pc."""
-    g = pickle.load(open(GRAPH, 'rb')); keys = block_keys(); P = []; early = {}
+    and the trip starts at the vehicle position (TripStatus 'tracked'); the Positioning object is ri.pc.
+    graph, keys: another map's link graph and block keys (generated blocks: gen/gen_guide_test.py); links: the
+    start and destination link keys (radio_route's links; default the nearest links to a and b)."""
+    g = graph if graph is not None else pickle.load(open(GRAPH, 'rb')); keys = keys or block_keys(); P = []; early = {}
 
     def place(pr, ri, loc):   # before CreateTrip: positioning up, RIF registered to its NavPosition, car placed
         early['mdb'] = MapDataBase(ri); k = len(ri.sent)
@@ -77,7 +109,7 @@ def chain(a, b, log=print, position=False):
         log('position: SetPositionByLocation result opcode', res, '; NavPositions', len(nav))
         if res != 7 or not nav: raise SystemExit('the car could not be placed')
 
-    r = radio_route(g, keys, a, b, via_rif=True, setup=lambda emu, pr, res: P.append(pr), log=lambda *x: None,
+    r = radio_route(g, keys, a, b, links=links, via_rif=True, setup=lambda emu, pr, res: P.append(pr), log=lambda *x: None,
                     position=place if position else None)
     pr = P[0]; ri = pr.ri
     log('route', r['states'], r['summary'], len(r['links']), 'links')
@@ -125,11 +157,11 @@ def chain(a, b, log=print, position=False):
     return r, ri, mdb
 
 
-def drive(a, b, log=print, step_ms=1000):
+def drive(a, b, log=print, step_ms=1000, graph=None, keys=None, links=(None, None)):
     """chain(a, b, position=True), guidance started on the trip, the HMI subscribed to RG's manoeuvre properties,
     then the car moved along the route (route_locations; the OS clock moves step_ms per position, firing timers).
-    Returns (steps, guidance): steps = [(link id, {function: payload of the last status})]."""
-    r, ri, mdb = chain(a, b, log=log, position=True)
+    Returns (steps, guidance, route): steps = [(link id, {function: payload of the last status})]."""
+    r, ri, mdb = chain(a, b, log=log, position=True, graph=graph, keys=keys, links=links)
     gd = Guidance(ri, {0x19: mdb.mdb}); pc = ri.pc
     gd.start(pc)
     op, pl = gd.start_guidance(max(ri.trips()))
@@ -137,7 +169,7 @@ def drive(a, b, log=print, step_ms=1000):
     if op != 7: raise SystemExit('guidance did not start')
     first = gd.subscribe()
     log('properties:', ', '.join(f'{PROPS.get(f, hex(f))} {"ok" if o == 6 else o}' for f, o, p in first))
-    g = pickle.load(open(GRAPH, 'rb')); keys = block_keys(); steps = []
+    g = graph if graph is not None else pickle.load(open(GRAPH, 'rb')); keys = keys or block_keys(); steps = []
     for k, rev, loc in route_locations(g, keys, r):
         n = len(ri.sent)
         res, nav = pc.set_position(loc)
@@ -148,7 +180,7 @@ def drive(a, b, log=print, step_ms=1000):
         dist = '' if d is None else f'next manoeuvre {int.from_bytes(d[4:8], "little")} m'
         log(f'  link {k[2]:5d}{" rev" if rev else "    "}: position {"ok" if res == 7 and nav else res}; {dist}',
             sorted(PROPS.get(f, hex(f)) for f in st if f != 0x121))
-    return steps, gd
+    return steps, gd, r
 
 
 if __name__ == '__main__':

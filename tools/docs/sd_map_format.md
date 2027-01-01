@@ -372,6 +372,11 @@ Sections identified so far (bit of the section mask):
         places, so positions within 50 m count as one node. A course with gaps counts from its first and to
         its last real node.
       - Not joined: ends in another main block, and ends of kept card level-1 links.
+    - The same holds at main-block borders, where the level-1 node is stored by both main blocks (each holds
+      its own links and externals of the other's there). A generator that keeps card level-1 links at a seam
+      must end them at the card's node, not at their member chains' ends: at Requena-east (A-3, level-2 node
+      on the border of two main blocks) the chain ends lay 400 m on either side of the node, level 1 had no way
+      across, and Requena → Valencia-Nord drove 35 km round a level-2 link (2.9 times the card's time).
 - **Country of a link.** A detail block has its country in a section-0 record 29 (u16 code: Spain
   `0x1670`, Andorra `0x5c4`; `nav_root.dat` lists 4). A block that holds several countries (Andorra's main
   and level-2 blocks) has none, and each of its links, except externals, carries a list-0 record 29 instead
@@ -589,6 +594,18 @@ Checked on all 380 blocks of `nav29317`, `nav29367` and `nav29090` with
 - Sections 6, 7 and 9 (guidance) can be emptied without changing emulated routes; section 0 cannot.
 - List 0 record type `0x40` is a **signpost**: `u8 kind, u8 n, u16 offset`, then n × `(u16 type, u16 offset)`
   into the name area (type 1 = name entry, `0x31`/`0x32` = a size/type record holding a road number).
+- Section 0 record type `0x08` (10 bytes: five u16) holds the block's **counts** (`blockmodel.counts8`; checked
+  on all 352 road blocks of the three Tortosa files):
+  - `[1]` links of kind 0 (`f0 >> 13`); they come first in section 5;
+  - `[2]` shape points: list 1 entries (2 bytes) plus list 5 entries (4 bytes) over all links;
+  - `[3]` links of kind 6 or 7;
+  - `[0]` about the leading nodes whose arms all lie on links of kind 0 or 7 (exact on 287 blocks);
+  - `[4]` is 0.
+
+  The positioning map library sizes its copy of the cluster from `[1]`-`[3]` (`ldb_u32GetClusterSize`,
+  `0x56b458`), with one 0x24-byte record per own link, indexed by link number. A regenerated block that kept
+  the card's record was read past its end (a link number above `[1]`; seen as an unaligned read in
+  `0x562e08` while the car moved under guidance). The route search does not use the record.
 - Region file `IBE/nav_root.dat` is not covered by the card signature (the signed one is
   `connect/rnw/nav_root.dat`). `IBE/aex/aexNNNNN.dat` ("TPNAV_ANNEXPORT") holds one annex per block,
   found through the block's section 0 record type `0x45` (offset, 0, size); its contents look like speed
@@ -666,6 +683,37 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
     each copy or external on it through the owner entry of its list 4 (flags none of `0x1c00`) and reports
     `0x21800402` (state 9 → 11) if there is none. The generator sets `f1` bits 11–12 on it, which
     `0x2f6dd8` treats as closed.
+- **Node arms carry the link's kind.** Bits 10–11 of a node arm are 0 for an own link, `0x800` for a copy
+  (kind 4/6) and `0xc00` for an external (kind 5/7), in detail and main blocks alike, and a block's own links
+  (kind 0) come first in section 5 (copies and externals may interleave after them). No exception in the card
+  blocks `check_groups.py` reads; generated blocks had copies with plain arms (kept card copies numbered among
+  the own links).
+- **A level-2 link's length** (f2) is the sum of the f2 of the members of all its instances (owner and copies,
+  each listing the level-1 links in its own level-2 block's area), leaving out members on the second carriageway
+  (`0x4000`) and level-1 copy or external instances (`0x400`): the copy of a level-1 link has the owner's length and
+  another instance lists the owner. 5,538 of 5,541 level-2 links on the card (the other 3 sum 3 to 20 times their f2; not examined).
+  An owner can list only level-1 copies, its copy the owners (a level-2 link east of Lleida).
+- **Level-1 members are not service roads:** 3 of 243,460 detail links with list 2 have `f1` bit 10.
+- **`f1` bit 13 marks links inside a junction area, and these are never level-1 members:** 75,341 detail owner links
+  carry it (one file in six), none has list 2. Matched to OSM around Málaga (chunk 103): 89 % of the roundabout
+  links carry it, 60 % of the slip roads (74 % of those 100 m to 1 km long, 36 % of those under 100 m) and 41 % of
+  the motorway pieces, against 2–10 % of ordinary roads. They are the links inside an interchange or a junction of
+  dual carriageways (motorway pieces at the A-15's Andoain junction, the ramps of the AP-7/A-7/A-397 interchange at
+  San Pedro de Alcántara). Level 1 steps over them: a level-1 node stands for the whole junction, and a level-1
+  link's members are the pieces between junctions. So a level-1 link's f2 (the sum of its members) leaves the
+  junction out: the A-397 → A-7 connector at San Pedro (level-1 link nav24532 16384:0x20, level-2 links
+  1081344:275/276) has one 53 m member, while its two nodes are 550 m apart.
+  - The route search costs the links of every level by their f2: the converter copies f2 to `+0x24` of the
+    converted record (nav24532 16384:0x20 keeps 22) and the search loop reads it there. The gaps that the member
+    lists leave count in the route's final time, not in the search's choice.
+  - The search tests bits 13 and 1 together (`0x20020000` in the converted word, `0x2f3194` and `0x2f325c`): such
+    links are exempt from the penalties of the avoid options (each part checks its option, e.g. `+0x64`, `+0xe4` of
+    the options, and adds a flag and the link's f2). Turn costs stay: generated Tortosa blocks gave the same 21
+    emulated routes and times with and without the bit on its 1,456 roundabout links.
+  - The generator sets the bit on OSM roundabouts and slip roads and leaves those links out of the level-1 length
+    (`mem_f2` in `gen_region.py`). The card's slip roads between a motorway and another junction are members
+    (at Fuengirola the A-7 ramps to the A-387 roundabout, level-2 links 1081344:132/134, 657 m and 413 m), so
+    leaving every slip road out makes such level-2 links too short; no OSM rule separates the two yet.
 - **An external has one local node, a copy two.** On the card every owner and copy (kinds 0, 4, 6) is named
   by exactly two node arms of its block and every external (kinds 5, 7) by exactly one (no exception in about
   790,000 links). A link of another block whose two ends both lie in a block is stored there as a copy, not as
@@ -732,6 +780,20 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
     the card). Every trip to Donostia station longer than a few km had no route. Cause in the generator: the
     pruning of dead-end level-1 stubs counted node degrees without the kept and forced level-1 links, so the
     slip roads into the centre, which met the network only on kept links, were pruned one after the other.
+- **The start is reached from above.** The search runs from the destination: detail, level 1, level 2 and 3
+  around it, then level 2, level 1 and detail around the start (`D*0 … D*3`, `L*2`, `L*1`, `L*0`; the blocks
+  each stage fetches can be seen at `0x181364`, the stages at `0x2f8108`). Level 1 near the start gets its
+  seeds where level-2 members enter its blocks, and the last detail search gets them from level-1 links that
+  enter the start's detail blocks. A detail road that no level-1 link leads to is therefore used near the start
+  only from wherever level 1 does reach the detail blocks, however short it is.
+  - Seen on generated data at Requena: level 1 had no street into the town centre (the card has three, class 3
+    unnumbered streets). Every start in the two central blocks went 4 km south at level 0, 25 km west on level 1
+    and got onto level 2 at Utiel (2.9 times the card's cost), while a start 500 m north, on the road to the
+    A-3, cost 1.2 times the card. Both searches had the same blocks and the same transitions.
+  - Glue area, start side (observed): `0x311b4c` first asks `0x353a1c`/`0x353dc0` for blocks across the start
+    link's border nodes; only when none is found (`0x2f3620`: the start block is the set's last entry) does
+    `0x311848` add up to 8 neighbours from section 3. A start link on a block border therefore loads the block
+    across that border instead of the ring of neighbours.
 - External links on the card copy the target's `f0` flags (`0xe000 | f0 & 0x1fff`) and its `f1`, have
   `f3 = 0`, and carry list 2 when the target is a level-1 member.
 

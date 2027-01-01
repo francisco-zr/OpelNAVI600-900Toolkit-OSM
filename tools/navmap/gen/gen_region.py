@@ -13,6 +13,7 @@ T0 = time.time()
 def log(*a): print(f'[{time.time() - T0:6.0f}s]', *a, flush=True)
 from rnwdec2 import all_blocks, nodes, D
 from blockmodel import parse, encode, patch_list4
+import blockmodel
 import level2, fringe, relink, turncodes
 
 U = 2 ** 32 / 360.0                      # binary angle units per degree
@@ -24,7 +25,11 @@ MAXUSED = 0xe000
 # Level-2 blocks (nav00001.dat) are the card's largest: several are above MAXUSED as they come (0xe1b8, 0xe2fc and
 # the largest, 0xe39c). They may use up to that size; their links are level-1 courses, not budgeted.
 MAXUSED_L2 = 0xe39c
-def size_limit(f): return MAXUSED_L2 if f == 'nav00001.dat' else MAXUSED
+# A level-2 block lists level-1 courses, which our finer level 1 makes longer, and once its shape points are gone it
+# cannot shrink (chunks 50/51 near Zaragoza: 0xe3a0 and 0xe450). The loader reads a block up to its used size rounded
+# to 4 KiB pages: up to 0xf000 it reads the 15 pages of the card's largest block. The firmware converter accepts it.
+L2_MAX = 0xf000
+def size_limit(f): return L2_MAX if f == 'nav00001.dat' else MAXUSED
 # f0 & 0x77 per OSM highway type, from the card's own links paired with OSM ways (class_calib.py: 30 main blocks
 # across Iberia and 16 in Catalonia): motorway 98 % class 0, trunk 44 % class 1 (28 % class 2), primary 66 % class 2,
 # motorway_link 34 % class 2. Secondary and tertiary roads depend on the road number (see link_attrs).
@@ -433,9 +438,16 @@ def link_attrs(l, urban_fn):
     if ow in ('yes', '1', 'true') or t.get('junction') in ('roundabout', 'circular') or hw == 'motorway' and ow != 'no': f1 |= 0x10
     elif ow == '-1': f1 |= 0x20
     if hw == 'pedestrian': f1 |= 0x800
-    if hw == 'service': f1 |= 0x400
+    if hw == 'service' and os.environ.get('SVC_BIT') != '0': f1 |= 0x400
     if urban_fn(l): f1 |= 0x40
     if hw == 'motorway': f1 |= 0x4100
+    # f1 bit 13: link inside a junction area. The card sets it on 89 % of the roundabout links, 60 % of the slip
+    # roads (74 % of those 100 m to 1 km long) and 41 % of the motorway pieces inside interchanges (no rule found for
+    # these yet). Level 1 leaves such links out of its members, so a level-1 link's length (f2) does not count them:
+    # see mem_f2.
+    # The search exempts them from the penalties of the avoid options (0x2f3194, 0x2f325c test f1 bits 13 and 1);
+    # turn costs stay (generated Tortosa: the same 21 emulated routes and costs with and without the bit).
+    if (t.get('junction') in ('roundabout', 'circular') or hw.endswith('_link')) and JUNCTION_BIT: f1 |= 0x2000
     length = sum(metres(a, b) for a, b in zip(l['pts'], l['pts'][1:]))
     return f0, f1, max(1, min(0xffff, int(round(length / LEN_UNIT)))), length
 
@@ -466,8 +478,12 @@ def merge_links(links, pos, keep_nodes, urban):
     alive = {id(l): l for l in links}
     by = collections.defaultdict(list)
     for l in links: by[l['a']].append(l); by[l['b']].append(l)
-    for n, ls in list(by.items()):
-        ls = [l for l in ls if id(l) in alive]
+    # Each node's list is read when its turn comes: a merge replaces the lists at the merged link's two ends. Read
+    # from a copy made before the loop, a node's list still held the links merged away and not the merged link: a
+    # node with three links seemed to have two and was merged through (the A-397 south of Ronda, where it splits into
+    # two one-way carriageways, became a U-turn from one carriageway into the other, and the two-way road ended there).
+    for n in list(by):
+        ls = [l for l in by[n] if id(l) in alive]
         if len(ls) != 2 or n in keep_nodes or ls[0] is ls[1]: continue
         x, y = ls
         if sig(x) != sig(y) or x['a'] == x['b'] or y['a'] == y['b']: continue
@@ -495,6 +511,8 @@ def est_bytes(l):
     return n
 
 
+JUNCTION_BIT = os.environ.get('JUNCTION_BIT') != '0'     # 0: roundabouts without f1 bit 13 (diagnosis)
+L1_NODE_DEBUG = tuple(map(float, os.environ['L1_NODE_DEBUG'].split(','))) if os.environ.get('L1_NODE_DEBUG') else None
 TRIM_EST = {}   # block -> (estimated bytes of the links kept, budget): see the size retry in main
 TRIM_N = {}     # block -> links kept by the trim (later steps add some: the 1023-link retry lowers from here)
 
@@ -804,12 +822,58 @@ def main():
                     kb = kids[ci - 1] if 1 <= ci <= len(kids) else None
                     if kb in inset: ms.append((kb, t & 0x3ff, bool(t & 0x8000), t & 0x6000)); kx_extra[kb].add(t & 0x3ff)
                 if ms: KI[(m, k)] = ms
+        # The card leaves short detail pieces at a level-1 node out of member lists (the A-15 at the Andoain junction:
+        # the members of the two level-1 copies there end 65 m and 195 m short of the node). A kept level-1 link or
+        # instance keeps those pieces as well, or the kept network has a gap there: at the seam between chunks 52 and
+        # 53 the motorway pieces at that node (copies of links the earlier chunk owns) were missing from the graph,
+        # level-2 link 196608:153 found its course over local roads (4.1 km, card 1.4) and Tolosa -> Donostia went
+        # round by Zarautz.
+        gap_keys = set(); gap_stats = collections.Counter()
+        blk_nodes = {}
+        def node_links(kb):
+            if kb not in blk_nodes:
+                D = card.model(*kb); at = collections.defaultdict(list)
+                for i_, r_ in enumerate(D['s4']):
+                    for x_ in r_[4] or []: at[i_].append(x_ & 0x3ff)
+                ends_ = collections.defaultdict(list)
+                for i_, ks_ in at.items():
+                    for k_ in ks_: ends_[k_].append(i_)
+                blk_nodes[kb] = (D, at, ends_)
+            return blk_nodes[kb]
+        for (m, k), ms in list(KX.items()) + list(KI.items()):
+            inf = FR1['keep'][m][k]; M0 = card.model(*m)
+            targets_ = [fringe.node_pos(M0, ni_) for ni_, fl in inf['nodes']]
+            for kb in {kb for kb, kk, rev, fl in ms}:
+                D, at, ends_ = node_links(kb); mem = {kk for b_, kk, rev, fl in ms if b_ == kb}
+                deg = collections.Counter(i_ for kk in mem for i_ in ends_.get(kk, ()))
+                for e0 in [i_ for i_, c in deg.items() if c == 1]:
+                    p0 = fringe.node_pos(D, e0)
+                    if min(metres(p0, t_) for t_ in targets_) < 15: continue
+                    # cheapest walk over the block's other links, up to 300 m, to a node at one of the instance's nodes
+                    best = {e0: 0.0}; prev_ = {}; q_ = [(0.0, e0)]; hit = None
+                    while q_:
+                        d_, n_ = heapq.heappop(q_)
+                        if d_ > best.get(n_, 1e18): continue
+                        if n_ != e0 and min(metres(fringe.node_pos(D, n_), t_) for t_ in targets_) < 15: hit = n_; break
+                        for kk in at.get(n_, ()):
+                            if kk in mem: continue
+                            for n2 in ends_.get(kk, ()):
+                                if n2 == n_: continue
+                                d2 = d_ + D['s5'][kk - 1][2] * LEN_UNIT
+                                if d2 <= 300 and d2 < best.get(n2, 1e18): best[n2] = d2; prev_[n2] = (n_, kk); heapq.heappush(q_, (d2, n2))
+                    if hit is None: gap_stats['member chain ends away from the node, no piece found'] += 1; continue
+                    n_ = hit
+                    while n_ in prev_:
+                        n_, kk = prev_[n_]; gap_keys.add((kb, kk)); kx_extra[kb].add(kk)
+                    gap_stats['member chain ends joined to the level-1 node by kept pieces'] += 1
+        gap_stats['kept pieces at level-1 nodes'] = len(gap_keys)
+        log('kept level-1 links: pieces at their nodes', dict(gap_stats))
         log('level-1 links kept for their outer instances', len(KX), 'members', sum(len(v) for v in KX.values()), dict(kx_stats),
             'kept level-1 instances with members', len(KI), 'members', sum(len(v) for v in KI.values()))
         FR = fringe.collect(card, inset, kx_extra)
         kx_keys = {(kb, kk) for ms in list(KX.values()) + list(KI.values()) for kb, kk, rev, fl in ms}
         kept = [(rb, k, inf) for rb, ks in FR['keep'].items() for k, inf in ks.items()
-                if inf and (inf['kind'] == 0 or (rb, k) in kx_keys and inf['kind'] in (4, 6) and 'a' in inf)]
+                if inf and (inf['kind'] == 0 or ((rb, k) in kx_keys or (rb, k) in gap_keys) and inf['kind'] in (4, 6) and 'a' in inf)]
         kept_keys = {(rb, k) for rb, k, inf in kept}
         boxes = [(min(p[0] for p in inf['pts']) - 0.0003, min(p[1] for p in inf['pts']) - 0.0003, max(p[0] for p in inf['pts']) + 0.0003,
                   max(p[1] for p in inf['pts']) + 0.0003, inf['pts']) for rb, k, inf in kept]
@@ -856,14 +920,24 @@ def main():
         def node_at(p_):
             nid0[0] -= 1; pos[nid0[0]] = p_; return nid0[0]
         links, nsp = level2.split(links, level2.course_ends(L2T) + kend, node_at)
-        n0 = len(links); links = [l for l in links if not along(l)]; stats_fr = collections.Counter(dropped_along_fringe=n0 - len(links))
+        n0 = len(links); gone = [l for l in links if along(l)]; links = [l for l in links if not along(l)]
+        stats_fr = collections.Counter(dropped_along_fringe=n0 - len(links))
+        lost = {l[e] for l in gone for e in ('a', 'b')}          # new nodes that had a road along the kept links
         stats_fr['new roads split at level-2 ends and kept link ends'] = nsp
         for (rb, i), p_ in FR['nodes'].items(): pos[('F', rb, i)] = p_
         # a node on a block border is stored by each block: one graph node per place for the kept links
-        fcanon = {}; at_place = {}
+        # Each block stores coordinates in its own grid (header shift), so one place can differ by a few 1e-6 degrees
+        # between blocks: matched exactly, the owner and a kept copy of an A-3 link east of Requena had a node each at
+        # one place, the new road joined the copy's, and the motorway was cut both ways (chunk 20). Within 1 m.
+        fcanon = {}; at_place = collections.defaultdict(list)
         for (rb, i), p_ in sorted(FR['nodes'].items()):
-            c = at_place.setdefault((round(p_[0] * 1e7), round(p_[1] * 1e7)), ('F', rb, i))
-            if c[1] != rb: fcanon[('F', rb, i)] = c
+            g_ = (round(p_[0] * 1e5), round(p_[1] * 1e5)); c = None
+            for gx in (g_[0] - 1, g_[0], g_[0] + 1):
+                for gy in (g_[1] - 1, g_[1], g_[1] + 1):
+                    for q_, n_ in at_place.get((gx, gy), ()):
+                        if c is None and n_[1] != rb and metres(q_, p_) < 1.0: c = n_
+            if c is None: at_place[g_].append((p_, ('F', rb, i)))
+            else: fcanon[('F', rb, i)] = c
         fc = lambda n: fcanon.get(n, n)
         for rb, k, inf in kept:
             f0, f1, f2, f3 = inf['f']
@@ -896,6 +970,35 @@ def main():
                     if end == 'a': l['pts'] = [best[2]] + l['pts'][1:]
                     else: l['pts'] = l['pts'][:-1] + [best[2]]
         stats_fr['open ends snapped to fringe nodes'] = len(snapped)
+        # A new node whose road along the kept links was left out keeps its other roads, and the kept link ends there
+        # on the card: join it to that kept node too, not only when it became an open end. North of Requena the
+        # CV-3951 leaves a roundabout; its first 15 m ran along a kept card link and were left out, the roundabout
+        # node kept its two roundabout links, and the kept link ended 7 m away from it: the road from Requena to the
+        # A-3 was cut and Requena -> Valencia-Nord went south at level 0 (3.1 times the card's cost).
+        deg = collections.Counter()
+        for l in links: deg[l['a']] += 1; deg[l['b']] += 1
+        cand = []
+        for n in (n for n in lost if deg[n] and not isinstance(n, tuple) and n not in snapped):
+            p_ = pos[n]; c = (int(p_[0] / 0.001), int(p_[1] / 0.001)); best = None
+            for gx in (c[0] - 1, c[0], c[0] + 1):
+                for gy in (c[1] - 1, c[1], c[1] + 1):
+                    for fid, fp in fgrid.get((gx, gy), []):
+                        d_ = metres(p_, fp)
+                        if d_ < 20 and (best is None or d_ < best[0]): best = (d_, fid, fp)
+            if best: cand.append((best[0], str(n), n, best))
+        nbr = collections.defaultdict(set)
+        for l in links: nbr[l['a']].add(l['b']); nbr[l['b']].add(l['a'])
+        joined = {}
+        for _, _, n, best in sorted(cand):
+            # one node per kept node: a second node of the same junction would make its links loops
+            if any(joined.get(m, (0, None))[1] == best[1] for m in nbr[n]) or best[1] in nbr[n]: continue
+            joined[n] = best
+        for l in links:
+            if l.get('raw'): continue
+            ja, jb = joined.get(l['a']), joined.get(l['b'])
+            if ja: l['a'] = ja[1]; l['pts'] = [ja[2]] + l['pts'][1:]
+            if jb: l['b'] = jb[1]; l['pts'] = l['pts'][:-1] + [jb[2]]
+        stats_fr['nodes of roads left out along kept links joined to the kept node'] = len(joined)
         fnodes_used = {l[e] for l in links for e in ('a', 'b') if isinstance(l[e], tuple)}
         stats_fr['fringe nodes'] = len(FR['nodes']); stats_fr['fringe nodes with a link'] = len(fnodes_used)
         log('fringe', dict(stats_fr))
@@ -904,7 +1007,9 @@ def main():
         log('after merging and trimming', len(links), 'links')
         by_node = collections.defaultdict(list)
         for l in links: by_node[l['a']].append((l['id'], 0)); by_node[l['b']].append((l['id'], 1))
-        L2 = level2.plan(P2, L2T, links, by_node, pos, log=log)
+        by_orig0 = {l['orig']: l['id'] for l in links if l.get('orig')}
+        kept_groups = {by_orig0[(kb, kk)]: (key, fl & 0x6000) for key, ms in list(KX.items()) + list(KI.items()) for kb, kk, rev, fl in ms if (kb, kk) in by_orig0}
+        L2 = level2.plan(P2, L2T, links, by_node, pos, log=log, kept_groups=kept_groups)
         L2['stats']['level-2 course links moved to the block around them'] = level2.rehome(L2['owners'], links, sub, ranges, {b: {card.key_block(hd[:8]) for hd, tl, pay in M['s2']} for b, M in P2.items()})
         l2mem = L2['force']; l2ends = L2['ends']; log('level 2', dict(L2['stats']), 'forced level-1 links', len(l2mem))
         # On the card, blocks that share a node are always neighbours of each other (section 3). Our blocks keep the
@@ -915,14 +1020,26 @@ def main():
         L2['stats']['links moved: blocks at a node not neighbours'], L2['stats']['nodes left with blocks that are not neighbours'] = \
             fix_nonneighbours(links, by_node, owner, card, inset, sub, {i for o in L2['owners'].values() for c in (o['fw'], o['bw']) if c for i, r in c if i is not None})
         # links per block, numbered 1..n
+        # Own links first, then kept original copies (kind 4/6 in f0): on the card a detail block's kind-0 links
+        # always come first (section 0 record 8 counts them) and copies follow. Sorted by class alone, the kept copies
+        # of the card's blocks came first in chunked builds (66 of them in a block at the Monrepos pass).
+        def link_order(i): return (links[i]['f0'] >> 13 != 0, links[i]['f0'] & 0xff, i)
         per = collections.defaultdict(list)
         for l in links: per[l['blk']].append(l['id'])
         num = {}
         for b, ids in per.items():
-            ids.sort(key=lambda i: (links[i]['f0'] & 0xff, i))
+            ids.sort(key=link_order)
             for k, i in enumerate(ids, 1): num[i] = (b, k)
         # ---------------- level 1: chains of L1-class links inside one sub-tile
         l1set = {l['id'] for l in links if l['f0'] & 0xff in L1_CLASSES}
+        # Tertiary roads without a number are class 5 (link_attrs), but the card has a third of them in class 3: the
+        # streets that carry level 1 through a town (Requena: Calle Constitucion and Avenida General Pereyra, class 3
+        # and level-1 members, join the N-III to the CV-3951). Without them the numbered roads ended at the edge of
+        # the town centre and were pruned back as dead ends. They serve as bridges (bridge_utert): a level-1 dead end
+        # goes on over them to the nearest other point of level 1, and those on level 1 become class 3 (below).
+        # Taken as candidates outright they kept whole street grids (chunk 103: 8,255 level-1 links against 4,431,
+        # and a main block that no longer fitted).
+        utert = {l['id'] for l in links if l['tags'].get('highway') == 'tertiary' and l['f0'] & 0xff == 0x75 and not l.get('raw')}
         # diagnosis: L1_TRACE=lon0,lat0,lon1,lat1 logs how many level-1-class links inside the box each stage keeps
         tbox = tuple(map(float, os.environ['L1_TRACE'].split(','))) if os.environ.get('L1_TRACE') else None
         tids = {i for i in l1set if tbox and all(tbox[0] <= x <= tbox[2] and tbox[1] <= y <= tbox[3] for x, y in links[i]['pts'])}
@@ -940,6 +1057,11 @@ def main():
                 for i in l1set | fixed: deg[links[i]['a']] += 1; deg[links[i]['b']] += 1
                 stubs = {i for i in l1set if (deg[links[i]['a']] == 1 or deg[links[i]['b']] == 1) and links[i]['f0'] & 0xff >= 0x22}
                 if not stubs: break
+                if tbox and _ == 0:
+                    for i in sorted(stubs & tids):
+                        L_ = links[i]; e_ = L_['a'] if deg[L_['a']] == 1 else L_['b']
+                        log('L1_TRACE stub', i, L_['way'], L_['tags'].get('highway'), round(L_['len']), 'open end', e_, tuple(round(v, 5) for v in pos[e_]),
+                            'arms there', [(j, links[j]['tags'].get('highway'), j in fixed, j in l1set) for j, _e in by_node.get(e_, [])])
                 l1set -= stubs
             adj = collections.defaultdict(list)
             for i in l1set | fixed: adj[links[i]['a']].append(i); adj[links[i]['b']].append(i)
@@ -953,32 +1075,55 @@ def main():
                         for j in adj[n]:
                             if j in fixed: touch = True
                             elif j not in seen_c: seen_c.add(j); st.append(j)
-                if not touch and sum(links[i]['len'] for i in comp) < 5000: small |= set(comp)
+                if not touch and sum(links[i]['len'] for i in comp) < 5000:
+                    small |= set(comp)
+                    if tbox and set(comp) & tids: log('L1_TRACE small piece', len(comp), 'links', round(sum(links[i]['len'] for i in comp)), 'm', sorted(set(comp) & tids))
             l1set -= small
             return l1set
-        l1set = prune(set(l1set))
-        log('level-1 candidate links after pruning', len(l1set))
+        # Pruned once, below, with the kept and forced level-1 links counted (they are known only there). An earlier
+        # prune here, without them, dropped the roads that meet level 1 only on a kept link and every piece under
+        # 5 km: central Requena lost the card's level-1 streets from the CV-3951 roundabout to the N-III, the kept
+        # link from the A-3 junction ended at that roundabout with no level-1 link on, and trips from the town centre
+        # to Valencia came down from level 2 25 km west at Utiel (2.9 times the card's cost).
+        log('level-1 candidate links', len(l1set))
         def drive(i, e):
             """can link i be driven away from its end e (0 = from a, 1 = from b)?"""
             f1 = links[i]['f1']
             return not f1 & 0x800 and not f1 & (0x20 if e == 0 else 0x10)
-        def connect_l1(l1set, forced, maxlen=3000.0):
+        def connect_l1(l1set, forced, maxlen=3000.0, nojoin=frozenset()):
             """Level 1 must be one network in both directions, as on the card: the radio climbs to level 1 near the
             start and must come down near the destination. Islands (and roads one can enter but not leave) come from
             one-way roads and from links dropped to fit the blocks. Join each island to the main network by the
-            shortest drivable detail path, both ways, up to maxlen; drop what cannot be joined. The kept original
-            links' border nodes ('F') count as joined to each other through the blocks around."""
-            st = collections.Counter()
-            for rnd in range(4):
-                allset = l1set | forced
+            shortest drivable detail path, both ways, up to maxlen; drop what cannot be joined.
+            Level-1 nodes shared with the blocks outside the chunk count as joined to each other through them; the
+            same test as the one-way pocket check after the level-1 links are built (below). A kept level-1 link
+            counts as one edge between its two ends (in its card direction), as it is stored: a road that meets it
+            half-way (often at a node joined to its members) reaches no level-1 node there. With its detail members
+            and every kept node counted as joined, such islands passed here and the pocket check dropped them
+            afterwards (chunk 103: 738 level-1 links)."""
+            is_out = lambda n: n in pos and not hidden(pos[n]) if outer_pos else isinstance(n, tuple)
+            kdir = {}
+            for L in kx_l1:
+                f1_ = (FR1['keep'][L['kept'][0]][L['kept'][1]]['f'][1] & 0x30) if L.get('kept') else 0
+                kdir[(L['a'], L['b'])] = f1_ if f1_ in (0x10, 0x20) else 0
+            def graph(allset):
                 out = collections.defaultdict(set); inn = collections.defaultdict(set)
-                for i in allset:
+                for i in allset - kx_mem - ki_mem:
                     a, b = links[i]['a'], links[i]['b']
                     if drive(i, 0): out[a].add(b); inn[b].add(a)
                     if drive(i, 1): out[b].add(a); inn[a].add(b)
-                nodes_ = {n for i in allset for n in (links[i]['a'], links[i]['b'])}
-                for n in nodes_:
-                    if isinstance(n, tuple): out['OUT'].add(n); out[n].add('OUT'); inn[n].add('OUT'); inn['OUT'].add(n)
+                for (a, b), d_ in list(kdir.items()) + [((a, b), d_) for a, b, d_ in ki_l1]:
+                    if d_ != 0x20: out[a].add(b); inn[b].add(a)
+                    if d_ != 0x10: out[b].add(a); inn[a].add(b)
+                for x, v in l1alias.items():         # other carriageway's ends, one node at level 1
+                    out[x].add(v); out[v].add(x); inn[x].add(v); inn[v].add(x)
+                for n in list(out) + list(inn):
+                    if n != 'OUT' and is_out(n): out['OUT'].add(n); out[n].add('OUT'); inn[n].add('OUT'); inn['OUT'].add(n)
+                return out, inn
+            st = collections.Counter()
+            for rnd in range(4):
+                allset = l1set | forced
+                out, inn = graph(allset)
                 def reach(adj, s0):
                     seen = {s0}; q = [s0]
                     while q:
@@ -991,7 +1136,7 @@ def main():
                 if tbox:
                     tt = [i for i in tids if i in allset]
                     log('L1_TRACE join round', rnd, 'box links', len(tt), collections.Counter((links[i]['a'] in fw_, links[i]['a'] in bw_) for i in tt), 'core', len(core), 'OUT arms', len(out['OUT']))
-                bad = {i for i in allset if links[i]['a'] not in core or links[i]['b'] not in core}
+                bad = {i for i in allset - kx_mem - ki_mem if links[i]['a'] not in core or links[i]['b'] not in core}
                 if rnd == 0: st['level-1 links off the main network'] = len(bad)
                 if not bad: break
                 # islands: pieces of the off-network links joined at shared nodes
@@ -1011,32 +1156,36 @@ def main():
                     seen_i |= comp; islands.append(comp)
                 added = set()
                 for comp in islands:
-                    for back in (False, True):
-                        # forward: from the island to the nearest core node; back: from the core to the island
-                        dist = {n: 0.0 for n in comp}; prev = {}; h = [(0.0, n) for n in comp]; heapq.heapify(h)
+                    done = set()
+                    for back, svc in ((False, False), (False, True), (True, False), (True, True)):
+                        # forward: from the island to the nearest core node; back: from the core to the island.
+                        # Service roads only when there is no other way (card: 3 of 243,460 level-1 members; joins
+                        # over rest areas and fuel stations put service-road networks on level 1)
+                        if svc and (back, True) in done: continue
+                        dist = {n: 0.0 for n in comp}; prev = {}; h = [(0.0, str(n), n) for n in comp]; heapq.heapify(h)
                         while h:
-                            d, n = heapq.heappop(h)
+                            d, _s, n = heapq.heappop(h)
                             if d > dist[n] or d > maxlen: continue
                             if n in core:
-                                while n in prev: n, i = prev[n]; added.add(i)
+                                while n in prev:
+                                    n, i = prev[n]; added.add(i)
+                                    if links[i]['f1'] & 0x400: st['service roads promoted to join level 1'] += 1
+                                done.add((back, True))
                                 break
                             for i, e in by_node[n]:
+                                if i in kx_mem or i in ki_mem: continue      # kept links are entered only at their ends
+                                if i in nojoin: continue                     # left out to fit a main block (below)
+                                if not svc and links[i]['f1'] & 0x400: continue
                                 if not (drive(i, 1 - e) if back else drive(i, e)): continue
                                 m = links[i]['b'] if e == 0 else links[i]['a']
                                 nd = d + links[i]['len']
-                                if nd < dist.get(m, 1e18): dist[m] = nd; prev[m] = (n, i); heapq.heappush(h, (nd, m))
+                                if nd < dist.get(m, 1e18): dist[m] = nd; prev[m] = (n, i); heapq.heappush(h, (nd, str(m), m))
                 added -= allset
                 st['detail links promoted to join level 1'] += len(added)
                 if not added: break
                 l1set = l1set | added
             allset = l1set | forced
-            out = collections.defaultdict(set); inn = collections.defaultdict(set)
-            for i in allset:
-                a, b = links[i]['a'], links[i]['b']
-                if drive(i, 0): out[a].add(b); inn[b].add(a)
-                if drive(i, 1): out[b].add(a); inn[a].add(b)
-            for n in {n for i in allset for n in (links[i]['a'], links[i]['b'])}:
-                if isinstance(n, tuple): out['OUT'].add(n); out[n].add('OUT'); inn[n].add('OUT'); inn['OUT'].add(n)
+            out, inn = graph(allset)
             if 'OUT' in out:
                 def reach(adj, s0):
                     seen = {s0}; q = [s0]
@@ -1045,13 +1194,13 @@ def main():
                         for y in adj[x]:
                             if y not in seen: seen.add(y); q.append(y)
                     return seen
-                core = reach(out, 'OUT') & reach(inn, 'OUT')
+                core = reach(out, 'OUT') & reach(inn, 'OUT'); L1CORE[0] = core
                 drop = {i for i in l1set if links[i]['a'] not in core or links[i]['b'] not in core}
                 st['level-1 links dropped (not joined)'] = len(drop); l1set = l1set - drop
-                st['forced level-1 links off the main network'] = sum(1 for i in forced if links[i]['a'] not in core or links[i]['b'] not in core)
+                st['forced level-1 links off the main network'] = sum(1 for i in forced - kx_mem - ki_mem if links[i]['a'] not in core or links[i]['b'] not in core)
             L1JOIN.clear(); L1JOIN.update(st)
             return l1set
-        L1JOIN = collections.Counter()
+        L1JOIN = collections.Counter(); L1CORE = [set()]
         stats = collections.Counter(); newblocks = {}
         nbx = {}
         def neighbour_index(M, target):
@@ -1078,14 +1227,40 @@ def main():
         for l in links:
             if l.get('raw'):
                 for n in (l['a'], l['b']): fgrid1[(int(pos[n][0] / 0.001), int(pos[n][1] / 0.001))].append(n)
-        def card_node(p_):
+        # At a grade-separated junction the card's level-1 node is no detail node: it sits at the junction centre and
+        # the member chains end some hundred metres before it (see level2.junction_alias). On a chunk border the outer
+        # main blocks keep their instances at that node, so both sides must end there: the chain ends of a kept link,
+        # 400 m apart on either side of the Requena-east junction of the A-3, cut level 1 between chunks 19 and 20 and
+        # Requena -> Valencia drove 35 km round a level-2 link (2.9 times the card's time). With no kept detail node
+        # within 30 m, the link ends at a detail node within 15 m, else at a level-1 node of its own at the card's place.
+        # The place is that of the link's instances in the outer blocks: over a tree built by older code (the bench) the
+        # main block's own nodes may lie elsewhere already.
+        dgrid = collections.defaultdict(list)
+        for n in by_node: dgrid[(int(pos[n][0] / 0.001), int(pos[n][1] / 0.001))].append(n)
+        l1only = {}                                    # level-1 node of its own -> main block of the kept link
+        outer_at = collections.defaultdict(lambda: ([], []))   # (main, kept link) -> places of its a and b in outer blocks
+        for ob, k_, j_, rb, k_old in FR1['refs']:
+            for i_, fl in fringe.link_nodes(FR1['outer'][ob], k_):
+                outer_at[(rb, k_old)][1 if fl & 0x8000 else 0].append(fringe.node_pos(FR1['outer'][ob], i_))
+        def nearest_in(grid, p_):
             c = (int(p_[0] / 0.001), int(p_[1] / 0.001)); best = None
             for gx in (c[0] - 1, c[0], c[0] + 1):
                 for gy in (c[1] - 1, c[1], c[1] + 1):
-                    for n in fgrid1.get((gx, gy), ()):
+                    for n in grid.get((gx, gy), ()):
                         d_ = metres(pos[n], p_)
                         if best is None or d_ < best[0]: best = (d_, n)
-            return best[1] if best and best[0] < 30 else None
+            return best
+        def card_node(p_, m_):
+            best = nearest_in(fgrid1, p_)
+            if best and best[0] < 30: return best[1]
+            best = nearest_in(dgrid, p_)
+            if best and best[0] < 15: return best[1]
+            n = next((x for x in l1only if metres(pos[x], p_) < 10), None)
+            if n is None:
+                n = ('L1', round(p_[0] * 1e6), round(p_[1] * 1e6)); pos[n] = p_; l1only[n] = m_
+                stats['kept L1 link end: level-1 node of its own at the card node'] += 1
+            elif l1only[n] != m_: l1only[n] = None     # a border node of two main blocks
+            return n
         for (m, k), ms in sorted(KX.items()):
             if any((kb, kk) not in by_orig for kb, kk, rev, fl in ms): stats['kept L1 link with a member not kept'] += 1; continue
             mem = [(by_orig[(kb, kk)], rev) for kb, kk, rev, fl in ms]
@@ -1107,15 +1282,38 @@ def main():
                 if b2 != b: l1alias[b2] = b
             ci = FR1['keep'].get(m, {}).get(k) or {}
             if ci.get('pts'):
-                ca, cb = card_node(ci['pts'][0]), card_node(ci['pts'][-1])
+                # where the outer blocks hold it (they are not rewritten); its own card nodes when none does
+                oa, ob_ = outer_at.get((m, k), ([], []))
+                pa, pb = (oa or [ci['pts'][0]])[0], (ob_ or [ci['pts'][-1]])[0]
+                if metres(pa, ci['pts'][0]) > 10 or metres(pb, ci['pts'][-1]) > 10: stats['kept L1 link end taken from its outer instance'] += 1
+                ca, cb = card_node(pa, m), card_node(pb, m)
                 if ca is not None and cb is not None and ca != cb and (ca, cb) != (a, b):
-                    for n in {a, b} - {ca, cb}: l1alias.setdefault(n, ca if metres(pos[n], pos[ca]) < metres(pos[n], pos[cb]) else cb)
+                    moved_ = {}
+                    for n in {a, b} - {ca, cb}: moved_[n] = l1alias.setdefault(n, ca if metres(pos[n], pos[ca]) < metres(pos[n], pos[cb]) else cb)
+                    for x_, v_ in list(l1alias.items()):          # the other carriageway's ends follow
+                        if v_ in moved_ and x_ != v_: l1alias[x_] = moved_[v_]
                     a, b = ca, cb; stats['kept L1 link ends moved to the card node'] += 1
             kx_l1.append(dict(members=mem, a=a, b=b, main=m, kept=(m, k)))
         stats['kept L1 links'] = len(kx_l1); stats['kept L1 carriageway ends joined'] = len(l1alias)
         kx_mem = {i for L in kx_l1 for i, rev in L['members']}; kx_ends = {L[e] for L in kx_l1 for e in ('a', 'b')} | set(l1alias)
         ki_mem = {by_orig[(kb, kk)] for ms in KI.values() for kb, kk, rev, fl in ms if (kb, kk) in by_orig}
         stats['kept level-1 instance members kept as links'] = len(ki_mem)
+        # the pieces at the nodes of kept level-1 links (gap_keys) lie inside those links' span: no new level-1 link
+        # over them (the level-2 course over the A-15 at Andoain made level-1 links of them beside the kept copies)
+        gap_mem = {by_orig[k_] for k_ in gap_keys if k_ in by_orig}
+        stats['kept pieces at level-1 nodes kept as links'] = len(gap_mem); ki_mem = ki_mem | gap_mem
+        # each kept instance is one level-1 link between the ends of its member chain, in its card direction
+        ki_l1 = []
+        for (m, k), ms in KI.items():
+            ids = [(by_orig[(kb, kk)], rev) for kb, kk, rev, fl in ms if (kb, kk) in by_orig]
+            if not ids: continue
+            cnt = collections.Counter(links[i][e] for i, r in ids for e in ('a', 'b'))
+            ends = [n for n, c in cnt.items() if c == 1]
+            if len(ends) != 2: stats['kept level-1 instances without two chain ends'] += 1; continue
+            i0, r0 = ids[0]; st_ = links[i0]['b'] if r0 else links[i0]['a']
+            if st_ not in ends: st_ = ends[0]
+            f1_ = FR1['keep'][m][k]['f'][1] & 0x30
+            ki_l1.append((st_, ends[1] if st_ == ends[0] else ends[0], f1_ if f1_ in (0x10, 0x20) else 0))
         stats['kept level-1 instance members on a level-2 course (left to the instance)'] = len(ki_mem & l2mem)
         l2mem = l2mem - ki_mem
         kx_ends |= {links[i][e] for i in ki_mem for e in ('a', 'b')}
@@ -1136,24 +1334,59 @@ def main():
         # they join the network as forced links. Left out, central Donostia (chunk 54) reached the chunk border only
         # through them and was dropped as an island (470 of 494 level-1 links): its blocks had no level-1 member,
         # the radio found no way up from there (no transition, 0x34ce08) and every longer trip to it had no route.
+        def bridge_utert(l1set, fixed, maxlen=2500.0):
+            """level-1 dead ends go on over unnumbered tertiary roads to the nearest node of level 1 that is not on
+            their own dead-end chain, both ways (see utert above); returns the links added"""
+            allset = l1set | fixed; deg = collections.Counter(); adj = collections.defaultdict(list)
+            for i in allset:
+                deg[links[i]['a']] += 1; deg[links[i]['b']] += 1; adj[links[i]['a']].append(i); adj[links[i]['b']].append(i)
+            added = set()
+            for i0 in sorted(l1set):
+                for n0 in (links[i0]['a'], links[i0]['b']):
+                    if deg[n0] != 1 or isinstance(n0, tuple): continue
+                    chain = {n0}; n, came = n0, i0                  # the dead-end chain up to its first junction
+                    while True:
+                        m = links[came]['b'] if links[came]['a'] == n else links[came]['a']
+                        chain.add(m)
+                        if deg[m] != 2: break
+                        nxt = [j for j in adj[m] if j != came]
+                        if not nxt: break
+                        n, came = m, nxt[0]
+                    paths = []
+                    for back in (False, True):                  # out of the dead end and into it (one-way streets)
+                        dist = {n0: 0.0}; prev = {}; h = [(0.0, str(n0), n0)]; hit = None
+                        while h:
+                            d, _s, n = heapq.heappop(h)
+                            if d > dist[n] or d > maxlen: continue
+                            if n not in chain and deg[n]: hit = n; break
+                            for i, e in by_node[n]:
+                                if i not in utert or i in allset: continue
+                                if not (drive(i, 1 - e) if back else drive(i, e)): continue
+                                m = links[i]['b'] if e == 0 else links[i]['a']
+                                nd = d + links[i]['len']
+                                if nd < dist.get(m, 1e18): dist[m] = nd; prev[m] = (n, i); heapq.heappush(h, (nd, str(m), m))
+                        if hit is None: break
+                        p_ = set(); n = hit
+                        while n in prev: n, i = prev[n]; p_.add(i)
+                        paths.append(p_)
+                    if len(paths) == 2: added |= paths[0] | paths[1]
+            return added
+        bridged = bridge_utert(l1set - kx_mem - l2mem - ki_mem, kx_mem | l2mem | ki_mem)
+        l1set |= bridged; l1trace('bridged', bridged)
         l1set = (connect_l1(prune(l1set - kx_mem - l2mem - ki_mem, kx_mem | l2mem | ki_mem), kx_mem | l2mem | ki_mem) | kx_mem | l2mem) - ki_mem; log('level-1 network joined', dict(L1JOIN))
         l1trace('after join', l1set)
-        # level-1 links holding both carriageways of a divided road along the level-2 courses, as on the card
-        dual, dalias = level2.dual_links(L2['owners'], links, by_node, sub, set(l1set), pos, L2['stats'])
-        dual_mem = {i for L in dual for i, rev in L['members']}
-        l1alias.update(dalias); kx_ends |= {L[e] for L in dual for e in ('a', 'b')} | set(dalias)
-        # one level-1 node per level-2 node (level2.junction_alias); JALIAS=0 leaves it out
-        kx_fixed = {L[e] for L in kx_l1 for e in ('a', 'b')}
-        jalias = {} if os.environ.get('JALIAS') == '0' else level2.junction_alias(L2['owners'], L2T, links, by_node, sub, pos, l1alias, kx_fixed, L2['stats'])
-        pre_alias = dict(l1alias)
-        for x, v in list(l1alias.items()):
-            if v in jalias: l1alias[x] = jalias[v]
-        l1alias.update(jalias); kx_ends |= set(jalias) | set(jalias.values())
-        for L in dual: L['a'], L['b'] = jalias.get(L['a'], L['a']), jalias.get(L['b'], L['b'])
-        stats['level-1 links inside a joined level-2 node left out (interchange)'] += sum(1 for L in dual if L['a'] == L['b'])
-        dual = [L for L in dual if L['a'] != L['b']]
-        log('level-2 nodes joined', {k: v for k, v in L2['stats'].items() if 'joined' in k})
-        log('level-1 links over both carriageways', {k: v for k, v in L2['stats'].items() if 'divided' in k or 'carriageway' in k})
+        prom = l1set & utert
+        for i in prom: links[i]['f0'] = (links[i]['f0'] & ~0xff) | 0x33
+        stats['tertiary links without a number on level 1 (class 3)'] = len(prom)
+        stats['tertiary links without a number left off level 1 (class 5)'] = len(utert - prom)
+        if prom:                                   # links are numbered in class order in each block
+            per = collections.defaultdict(list)
+            for l in links: per[l['blk']].append(l['id'])
+            num = {}
+            for b, ids in per.items():
+                ids.sort(key=link_order)
+                for k, i in enumerate(ids, 1): num[i] = (b, k)
+        l1alias0, kx_ends0, l2st0 = dict(l1alias), set(kx_ends), collections.Counter(L2['stats'])
         # pass 1: the external instances of every link (a border link is stored once, in its owner block; the
         # blocks around it get an external instance). On the card every instance lists all the others in list4,
         # and the radio gives all instances of one link the same identity through these lists.
@@ -1253,37 +1486,55 @@ def main():
         # 3. externals: at the own nodes (kind 7, accepted above) and at the halo copies' other nodes (kind 5)
         def ext_ok(b, j):
             return not (links[j].get('raw') and links[j]['raw']['kind'] != 0) and mutual(b, links[j]['blk']) and all(c == b or mutual(b, c) for c in held[j])
+        def fits_blk(b, i):
+            try:
+                for n in (links[i]['a'], links[i]['b']): node_xy(card.model(*b), pos[n])
+                return True
+            except ValueError: return False
         for b in sorted(inset):
-            ids = per.get(b, []); own = own_of[b]; own_nodes = own_nodes_of[b]; cop = cop_of[b]
+            ids = per.get(b, []); own = own_of[b]; own_nodes = own_nodes_of[b]; cop = cop_of[b]; promo = set()
             # A copy's two nodes must hold every link of the node, as own link, copy or external: on the card each copy
             # node has as many arms as the owner's node there (6,834 of 6,834 around Tortosa). The search gives all
             # instances of a link one slot and expands the instance that holds it; when that is a copy whose node lacks
             # a link, the search never takes that link there (a roundabout in Tortosa: the radio drove round it through
             # the old town). So a copy goes only where its nodes can be completed; one at an own node becomes an external.
+            # A link of another block whose two ends both lie in the block is stored there as a copy, not as an
+            # external (card: no exception in about 790,000 links): an external holds one node, and the block's other
+            # node of that link then lacks it (a level-1 copy at Sabinanigo, whose node lacked the street into the town,
+            # stopped routes from the town south on the A-23). Such externals become copies when the copy's nodes can be
+            # completed (checked by the loop like any copy); one left out by the loop stays an external.
+            no_promo = set()
             while True:
-                bad = set()
-                for i in cop:
-                    for n in (links[i]['a'], links[i]['b']):
-                        if n in own_nodes: ok = all(j in own or j in cop or j in touch_ok[b] or j in kept_in[b] for j, e in by_node[n])
-                        else: ok = all(j in own or j in cop or j in kept_in[b] or ext_ok(b, j) for j, e in by_node[n])
-                        if not ok: bad.add(i); break
-                if not bad: break
-                for i in bad:
-                    cop.discard(i)
-                    if i not in touch_ok[b]: held[i].discard(b)
-                stats['halo copies left out: a node of theirs would miss a link'] += len(bad)
-            nodes = own_nodes | {n for i in cop for n in (links[i]['a'], links[i]['b'])}
-            exts = {}
-            for n in sorted(nodes, key=lambda n: n not in own_nodes):
-                for i, e in by_node[n]:
-                    if i in own or i in cop or i in exts or os.environ.get('NOEXT'): continue
-                    if n in own_nodes:
-                        if i in touch_ok[b]: exts[i] = n
-                    elif usable(b, i):
-                        if accept(i, b): exts[i] = n
-                        else: stats['instance left out: block not a neighbour of all the others (frontier)'] += 1
+                while True:
+                    bad = set()
+                    for i in cop:
+                        for n in (links[i]['a'], links[i]['b']):
+                            if n in own_nodes: ok = all(j in own or j in cop or j in touch_ok[b] or j in kept_in[b] for j, e in by_node[n])
+                            else: ok = all(j in own or j in cop or j in kept_in[b] or ext_ok(b, j) for j, e in by_node[n])
+                            if not ok: bad.add(i); break
+                    if not bad: break
+                    for i in bad:
+                        cop.discard(i)
+                        if i in promo: no_promo.add(i); promo.discard(i); stats['externals with both ends here: copy left out, node would miss a link'] += 1; continue
+                        if i not in touch_ok[b]: held[i].discard(b)
+                    stats['halo copies left out: a node of theirs would miss a link'] += len(bad)
+                nodes = own_nodes | {n for i in cop for n in (links[i]['a'], links[i]['b'])}
+                exts = {}
+                for n in sorted(nodes, key=lambda n: n not in own_nodes):
+                    for i, e in by_node[n]:
+                        if i in own or i in cop or i in exts or os.environ.get('NOEXT'): continue
+                        if n in own_nodes:
+                            if i in touch_ok[b]: exts[i] = n
+                        elif usable(b, i):
+                            if accept(i, b): exts[i] = n
+                            else: stats['instance left out: block not a neighbour of all the others (frontier)'] += 1
+                more = {i for i in exts if i not in no_promo and links[i]['a'] in nodes and links[i]['b'] in nodes
+                        and not (links[i].get('raw') and links[i]['raw']['kind'] != 0) and fits_blk(b, i)}
+                if not more: break
+                cop |= more; promo |= more
             # card order: own, copies touching own nodes (kind 6), externals at own nodes (7), the other copies (4),
             # externals at halo nodes (5)
+            stats['externals with both ends here stored as copies'] += len(promo)
             k6 = [i for i in cop if links[i]['a'] in own_nodes or links[i]['b'] in own_nodes]
             k4 = [i for i in cop if i not in k6]
             k7 = [i for i, n in exts.items() if n in own_nodes]; k5 = [i for i in exts if i not in k7]
@@ -1298,7 +1549,32 @@ def main():
         G_copies = collections.defaultdict(list)
         for (b, i), kind in inst_kind.items():
             if kind in (4, 6): G_copies[i].append(b)
+        stats0 = collections.Counter(stats)
+        fit_prev = [None]; fit_stall = [False]; fit_out = set()
         for it in range(40):
+            # Each round describes the level-1 network as it is now: counts start again, and the links over both
+            # carriageways and the joined level-2 nodes are planned again on the current level-1 links. Planned once,
+            # a road that joined level 1 in a later round (connect_l1 after trimming) could meet such a link half-way,
+            # where it has no node: at Marbella a motorway exit left from the second carriageway inside a link, and
+            # the 41 level-1 nodes behind it could be left but not reached (one-way pocket check).
+            stats.clear(); stats.update(stats0)
+            l1alias, kx_ends = dict(l1alias0), set(kx_ends0); L2['stats'].clear(); L2['stats'].update(l2st0)
+            # level-1 links holding both carriageways of a divided road along the level-2 courses, as on the card
+            dual, dalias = level2.dual_links(L2['owners'], links, by_node, sub, set(l1set), pos, L2['stats'])
+            dual_mem = {i for L in dual for i, rev in L['members']}
+            l1alias.update(dalias); kx_ends |= {L[e] for L in dual for e in ('a', 'b')} | set(dalias)
+            # one level-1 node per level-2 node (level2.junction_alias); JALIAS=0 leaves it out
+            kx_fixed = {L[e] for L in kx_l1 for e in ('a', 'b')}
+            jalias = {} if os.environ.get('JALIAS') == '0' else level2.junction_alias(L2['owners'], L2T, links, by_node, sub, pos, l1alias, kx_fixed, L2['stats'], node_main=l1only)
+            pre_alias = dict(l1alias)
+            for x, v in list(l1alias.items()):
+                if v in jalias: l1alias[x] = jalias[v]
+            l1alias.update(jalias); kx_ends |= set(jalias) | set(jalias.values())
+            for L in dual: L['a'], L['b'] = jalias.get(L['a'], L['a']), jalias.get(L['b'], L['b'])
+            stats['level-1 links inside a joined level-2 node left out (interchange)'] += sum(1 for L in dual if L['a'] == L['b'])
+            dual = [L for L in dual if L['a'] != L['b']]
+            log('level-2 nodes joined', {k: v for k, v in L2['stats'].items() if 'joined' in k})
+            log('level-1 links over both carriageways', {k: v for k, v in L2['stats'].items() if 'divided' in k or 'carriageway' in k})
             def l1_arms(n): return [(i, e) for i, e in by_node[n] if i in l1set]
             why = collections.Counter()
             def is_l1_node(n, count=False):
@@ -1328,6 +1604,31 @@ def main():
             for n in list(by_node):
                 if l1_arms(n): is_l1_node(n, True)
             log('L1 node reasons', dict(why))
+            # A kept card level-1 link that ends at a level-1 node of its own (card_node: no detail node near the card's
+            # node) meets the new level-1 links only if they end there too: the new network's level-1 nodes within 60 m
+            # join it, as course ends join at a level-2 node (level2.junction_alias), and level-1 links between two of
+            # them are left out. West of Requena the card's node of the N-III lies 15 m from the roundabout nodes of
+            # the new roads: the kept link ended alone there, the climb onto level 1 went west, and Requena ->
+            # Valencia-Nord drove 25 km the wrong way to reach level 2 (3.1 times the card's cost).
+            # The same holds, within 30 m, for a kept link's end at a detail node that no new level-1 link reaches (the
+            # node of that case is a kept detail node at the card's place).
+            l1a = dict(l1alias)
+            lonely = [n for n in kx_fixed if n in l1only or (n in by_node and not any(i not in kx_mem for i, e in l1_arms(n)))]
+            if lonely:
+                ngrid = collections.defaultdict(list)
+                for n in by_node:
+                    if n not in kx_fixed and l1a.get(n, n) == n and is_l1_node(n):
+                        ngrid[(int(pos[n][0] / 0.001), int(pos[n][1] / 0.001))].append(n)
+                for n0 in sorted(lonely, key=str):
+                    if l1a.get(n0, n0) != n0: continue
+                    c = (int(pos[n0][0] / 0.001), int(pos[n0][1] / 0.001))
+                    for gx in (c[0] - 1, c[0], c[0] + 1):
+                        for gy in (c[1] - 1, c[1], c[1] + 1):
+                            for n in ngrid.get((gx, gy), ()):
+                                if l1a.get(n, n) == n and metres(pos[n], pos[n0]) < (60 if n0 in l1only else 30):
+                                    for x_, v_ in list(l1a.items()):
+                                        if v_ == n: l1a[x_] = n0
+                                    l1a[n] = n0; stats['level-1 nodes joined to a kept link end at the card node'] += 1
             l1links = [dict(L) for L in kx_l1 + dual]; done = set(kx_mem) | dual_mem
             for n in list(by_node):
                 if not is_l1_node(n): continue
@@ -1340,9 +1641,16 @@ def main():
                         if is_l1_node(nxt): end = nxt; break
                         ci, ce = [x for x in l1_arms(nxt) if x[0] != ci][0]
                         if ci in done: end = nxt; break
-                    a_, b_ = l1alias.get(n, n), l1alias.get(end, end)
+                    a_, b_ = l1a.get(n, n), l1a.get(end, end)
                     if a_ == b_ and pre_alias.get(n, n) != pre_alias.get(end, end):
                         stats['level-1 links inside a joined level-2 node left out (interchange)'] += 1; continue
+                    if a_ == b_:
+                        # a loop (a ramp back to its own junction) leads nowhere at level 1: the card has 10 in 10,750
+                        # level-1 links of eastern Iberia, our junctions had 27 in 583 around Requena. Also on a level-2
+                        # course: both ends are one level-1 node, so the course's chain goes on without it. Kept there,
+                        # three carriageway pieces at the A-15's Andoain node whose ends were joined to the kept links'
+                        # card node added 259 m to level-2 link 245760:137 (card 1,431 m).
+                        stats['level-1 loops left out' + (' (on a level-2 course)' if any(ci in l2mem for ci, r in chain) else '')] += 1; continue
                     l1links.append(dict(members=chain, a=a_, b=b_, main=sub[links[chain[0][0]]['blk']]))
             # loops without L1 nodes are left out (rare)
             # A level-1 node is stored in its link's main block, within 32767 units of the block's centre. A chain
@@ -1379,6 +1687,10 @@ def main():
                     d_ = l1dir(L); a_, b_ = L['a'], L['b']; n1 |= {a_, b_}
                     if d_ != 0x20: g_out[a_].add(b_); g_in[b_].add(a_)
                     if d_ != 0x10: g_out[b_].add(a_); g_in[a_].add(b_)
+                for a_, b_, d_ in ki_l1:             # the kept instances are level-1 links of these blocks too
+                    a_, b_ = l1a.get(a_, a_), l1a.get(b_, b_); n1 |= {a_, b_}
+                    if d_ != 0x20: g_out[a_].add(b_); g_in[b_].add(a_)
+                    if d_ != 0x10: g_out[b_].add(a_); g_in[a_].add(b_)
                 opn = {n for n in n1 if n in pos and not hidden(pos[n])}
                 def reach(g):
                     seen = set(opn); fr_ = list(opn)
@@ -1387,6 +1699,12 @@ def main():
                             if m_ not in seen: seen.add(m_); fr_.append(m_)
                     return seen
                 good = reach(g_out) & reach(g_in)
+                if os.environ.get('POCKET_DUMP'):
+                    pickle.dump(dict(l1links=[(L['a'], L['b'], l1dir(L), L['members'], bool(L.get('kept'))) for L in l1links], opn=opn, good=good,
+                                     l1set=l1set, kx_mem=kx_mem, ki_mem=ki_mem, l2mem=l2mem, ki_l1=ki_l1, kdir=[(L["a"], L["b"]) for L in kx_l1], core=L1CORE[0], l1a=l1a,
+                                     links={l['id']: dict(a=l['a'], b=l['b'], f1=l['f1'], f0=l['f0'], len=l['len'], way=l.get('way'), hw=l['tags'].get('highway'), pts=[l['pts'][0], l['pts'][-1]]) for l in links},
+                                     out_nodes={n for n in pos if not hidden(pos[n])} if outer_pos else set()),
+                                open(os.environ['POCKET_DUMP'], 'wb'), protocol=4)
                 l2mem = {i for o in L2['owners'].values() for dr in ('fw', 'bw') for i, r in (o.get(dr) or []) if i is not None}
                 keep_l1 = []
                 for L in l1links:
@@ -1394,6 +1712,10 @@ def main():
                     if L.get('kept'): stats['level-1 links in a one-way pocket kept (card link)'] += 1; keep_l1.append(L); continue
                     if any(i in l2mem for i, r in L['members']): stats['level-1 links in a one-way pocket kept (level-2 course)'] += 1; keep_l1.append(L); continue
                     stats['level-1 links in a one-way pocket left out'] += 1
+                    if any(i in utert for i, r in L['members']): stats['level-1 links in a one-way pocket left out (over a tertiary bridge)'] += 1
+                    cr_ = L1CORE[0]
+                    stats['pocket links with both detail ends in the joined network' if L['a'] in cr_ and L['b'] in cr_ else 'pocket links off the joined network'] += 1
+                    if os.environ.get('POCKET_LOG'): log('pocket', L['a'] in cr_, L['b'] in cr_, L['a'], L['b'], [(links[i]['way'], links[i]['tags'].get('highway'), round(links[i]['len'])) for i, r in L['members']][:4])
                 stats['level-1 nodes on the chunk border'] = len(opn)
                 l1links = keep_l1
             l1trace('final members', {i for L in l1links for i, r in L['members']})
@@ -1421,6 +1743,17 @@ def main():
             # exception in 24,000 members around Tortosa). So a main block whose children hold a detail copy of a member
             # holds the level-1 link as a copy. Without it the radio does not seed its detail search from those copies
             # (generated Tortosa trips with halos ended in state 9 -> 6, see README).
+            # a kept original instance stands at the node of any level-1 link at its place (see attach1 below)
+            l1grid = collections.defaultdict(list)
+            for n in dict.fromkeys(L[e] for L in l1links for e in ('a', 'b')): l1grid[(int(pos[n][0] / 0.001), int(pos[n][1] / 0.001))].append(n)
+            def kept_node1(m, M0, js, ni_):
+                """(graph node or None, place) of node ni_ of a kept original level-1 instance in main block m"""
+                p_ = fringe.node_pos(M0, ni_)
+                c_ = (int(p_[0] / 0.001), int(p_[1] / 0.001))
+                cand = [(metres(p_, pos[n]), n) for gx in (c_[0] - 1, c_[0], c_[0] + 1) for gy in (c_[1] - 1, c_[1], c_[1] + 1) for n in l1grid.get((gx, gy), ())]
+                cand = [x for x in cand if xy_ok(M0, pos[x[1]])]     # a node the main block can store
+                if not cand: cand = [(metres(p_, pos[n]), n) for n in dict.fromkeys(l1links[j][e] for j in js for e in ('a', 'b'))]
+                return (min(cand)[1] if cand and min(cand)[0] < 300 else None), p_
             plan1 = {}; inst1 = collections.defaultdict(list); copy1 = collections.defaultdict(set); ext1_node = {}
             held1 = collections.defaultdict(set)
             for j, L1 in enumerate(l1links): held1[j].add(L1['main'])
@@ -1445,10 +1778,32 @@ def main():
                     copy1[m].add(j)
             for m in mains:
                 M0 = card.model(*m); js = l1per.get(m, []); ownset = set(js); ext = []; extidx = {}
+                # Nodes of the card's copies of kept level-1 links that stay in this block (kx_inst): a copy's node holds
+                # every link of the node (card: no exception), so the new level-1 links there get externals here too.
+                # Left out, the card's copy of a kept link east of Sabinanigo stood alone on its node in a generated
+                # main block, without the three new links the owner's node has.
+                kc_nodes = []
+                for k2, inf in sorted(FR1['keep'].get(m, {}).items()):
+                    if not inf or inf['kind'] not in (4, 6): continue
+                    if not any((card.key_block(M0['s3'][ni - 1][0][:8]) if 1 <= ni <= len(M0['s3']) else None, t & 0x3ff) in kx_of for t, ni in inf['ents']): continue
+                    for ni_, fl in inf['nodes']:
+                        n_ = kept_node1(m, M0, js, ni_)[0]
+                        if n_ is not None and n_ not in kc_nodes: kc_nodes.append(n_)
+                # a level-1 link of another block met at both its nodes is a copy here, as in detail (card rule); an
+                # external would leave the block's other node of it without the link
+                nodes_m = {n for j in list(js) + sorted(copy1[m]) for n in (l1links[j]['a'], l1links[j]['b'])} | set(kc_nodes)
+                for j in sorted({j for n in nodes_m for j, e in l1_by_node[n]}):
+                    if j in ownset or j in copy1[m] or (m, j) in kx_inst: continue
+                    if l1links[j]['a'] not in nodes_m or l1links[j]['b'] not in nodes_m: continue
+                    if neighbour_index(M0, l1links[j]['main']) is None or not fits1(m, j) or not accept1(j, m): continue
+                    copy1[m].add(j); stats['level-1 links with both ends here stored as copies'] += 1
                 for j in sorted(copy1[m]):
                     ext.append((j, neighbour_index(M0, l1links[j]['main']))); extidx[j] = len(js) + len(ext); inst1[j].append((m, extidx[j]))
                 stats['level-1 copies'] += len(copy1[m])
-                for n in dict.fromkeys(n for j in list(js) + sorted(copy1[m]) for n in (l1links[j]['a'], l1links[j]['b'])):
+                if kc_nodes: stats['level-1 nodes of kept copies completed with externals'] += len(kc_nodes)
+                for n in dict.fromkeys([n for j in list(js) + sorted(copy1[m]) for n in (l1links[j]['a'], l1links[j]['b'])] + kc_nodes):
+                    if L1_NODE_DEBUG and n in pos and metres(pos[n], L1_NODE_DEBUG) < 10:
+                        log('L1_NODE_DEBUG', m, n, [(j, e, l1links[j]['main'], j in ownset, j in extidx, (m, j) in kx_inst, neighbour_index(M0, l1links[j]['main']), sorted(held1[j])) for j, e in l1_by_node[n]])
                     for j, e in l1_by_node[n]:
                         if j in ownset or j in extidx: continue
                         if (m, j) in kx_inst: stats['kept L1 link: original instance used'] += 1; continue
@@ -1456,29 +1811,52 @@ def main():
                         if ni is None or not accept1(j, m): stats['L1 join to non-neighbour skipped'] += 1; continue
                         ext.append((j, ni)); extidx[j] = len(js) + len(ext); inst1[j].append((m, extidx[j])); ext1_node[(m, j)] = n
                 plan1[m] = (ext, extidx)
+            def mem_f2(i):
+                """what a detail member adds to its level-1 link's length: nothing inside a junction area (f1 bit 13). On the
+                card such links are in no member list and a level-1 link's f2 is the sum of its members: the level-1 link over
+                the A-397 → A-7 connector at San Pedro de Alcántara (nav24532 16384:0x20) has one 53 m member while its nodes lie
+                550 m apart, in the interchange on either side. The radio's search costs level-1 and level-2 links by their f2
+                (it reads +0x24 of the converted record on every level), so counting the ramps made every change of road at
+                level 1 and 2 too dear: level-2 links 1081344:275/276 came out 1.5 km and 1 km long (card 53 m and 45 m), and
+                Ronda → Algeciras left the A-7 at San Pedro for a detour."""
+                return 0 if links[i]['f1'] & 0x2000 else links[i]['f2']
             def l1rec(j):
                 """f0..f3 of level-1 link j's owner record"""
                 L1 = l1links[j]
                 if L1.get('kept'): return tuple(FR1['keep'][L1['kept'][0]][L1['kept'][1]]['f'])
-                f2 = 0
-                for q, (i, rev) in enumerate(L1['members']):
-                    if L1.get('flags') and L1['flags'][q] & 0x6000 == 0x4000: continue
-                    f2 += links[i]['f2']
                 l0 = links[L1['members'][0][0]]
-                return (l0['f0'] & 0x3ff, l1f1[j], min(0xffff, f2), 0x100)
+                return (l0['f0'] & 0x3ff, l1f1[j], l1f2(j), 0x100)
             def l1f2(j):
                 L1 = l1links[j]
                 if L1.get('kept'): return FR1['keep'][L1['kept'][0]][L1['kept'][1]]['f'][2]
                 fl = L1.get('flags') or [0] * len(L1['members'])
-                return min(0xffff, sum(links[i]['f2'] for (i, rev), f in zip(L1['members'], fl) if f != 0x4000))
+                return max(1, min(0xffff, sum(mem_f2(i) for (i, rev), f in zip(L1['members'], fl) if f & 0x6000 != 0x4000)))
             l2stats = collections.Counter()
             inst1_ext = {j: [(m, k) for m, k in v if j not in copy1[m]] for j, v in inst1.items()}   # level 2 lists externals
-            l2blocks, l1par = level2.build(card, P2, L2['owners'], links, l1links, l1of, l1num, l1f2, inst1_ext, l2stats, simplify)
+            # Level-2 courses over kept level-1 instances (copies/externals of outer level-1 links, ki_mem): the
+            # level-2 link lists the instance, as the card does (the A-3 east of Requena: owner 524288:308 lists
+            # 0x4f8, copy 248 of main block 81920, of a link owned by an outer main block). These courses found no
+            # level-1 link there: the owner was left without members and with length 0, and the radio, coming down
+            # to Requena from level 2, got onto level 1 only at Utiel (Requena -> Valencia-Nord 2.7 times the card).
+            # The instances get the numbers the main blocks give them below (after own links and externals).
+            l1links_x = list(l1links); l1of_x = dict(l1of); l1num_x = dict(l1num); kif2 = {}
+            for m in mains:
+                nono = [(k, inf) for k, inf in sorted(FR1['keep'].get(m, {}).items()) if inf and inf['kind'] not in (0, 'broken')]
+                for q, (k, inf) in enumerate(nono, 1):
+                    mem = [(by_orig[(kb, kk)], rev) for kb, kk, rev, fl in KI.get((m, k), []) if (kb, kk) in by_orig]
+                    if not mem or any(i in l1of_x for i, r in mem): continue
+                    j = len(l1links_x); l1links_x.append(dict(members=mem, main=m, kept_instance=(m, k)))
+                    for i, r in mem: l1of_x[i] = (j, r)
+                    l1num_x[j] = (m, (len(l1per.get(m, [])) + len(plan1[m][0]) + q) | (0x400 if inf['kind'] in (4, 6) else 0xc00))
+                    kif2[j] = inf['f'][2]
+            stats['kept level-1 instances that level-2 courses can list'] = len(kif2)
+            nreal = len(l1links)
+            l2blocks, l1par = level2.build(card, P2, L2['owners'], links, l1links_x, l1of_x, l1num_x, lambda j: kif2[j] if j >= nreal else l1f2(j),
+                                           inst1_ext, l2stats, simplify)
+            l1par = {j: v for j, v in l1par.items() if j < nreal}
             # level-1 fringe: outer main blocks point at original level-1 links of our main blocks. Point them at our
             # level-1 link that ends nearest to the same place; keep the original level-1 copies/externals that lead out.
             remap1 = {}; extra4 = collections.defaultdict(bytes); nonown1 = {}; attach1 = {}; retj = {}; memfl = {}
-            l1grid = collections.defaultdict(list)
-            for n in dict.fromkeys(L[e] for L in l1links for e in ('a', 'b')): l1grid[(int(pos[n][0] / 0.001), int(pos[n][1] / 0.001))].append(n)
             for m in mains:
                 M0 = card.model(*m); js = l1per.get(m, []); ends = [(pos[l1links[j][e]], j, e) for j in js for e in ('a', 'b')]
                 ext, extidx = plan1[m]; ks = FR1['keep'].get(m, {})
@@ -1486,15 +1864,11 @@ def main():
                 for q, (k, inf) in enumerate(nonown1[m], 1):
                     remap1[(m, k)] = len(js) + len(ext) + q
                     for ni_, fl in inf['nodes']:
-                        p_ = fringe.node_pos(M0, ni_)
                         # the node of any level-1 link at that place (a kept original instance stands at the node of the
                         # link it stands for, which other main blocks own): joining it to the nearest end of this main's
                         # own links, up to 300 m away, left that node without the instance's arm
-                        c_ = (int(p_[0] / 0.001), int(p_[1] / 0.001))
-                        cand = [(metres(p_, pos[n]), n) for gx in (c_[0] - 1, c_[0], c_[0] + 1) for gy in (c_[1] - 1, c_[1], c_[1] + 1) for n in l1grid.get((gx, gy), ())]
-                        cand = [x for x in cand if xy_ok(M0, pos[x[1]])]     # a node the main block can store
-                        if not cand: cand = [(metres(p_, pos[n]), n) for n in dict.fromkeys(l1links[j][e] for j in js for e in ('a', 'b'))]
-                        attach1[(m, k, ni_)] = min(cand)[1] if cand and min(cand)[0] < 300 else ('F1', m, ni_)
+                        n_, p_ = kept_node1(m, M0, js, ni_)
+                        attach1[(m, k, ni_)] = n_ if n_ is not None else ('F1', m, ni_)
                         if isinstance(attach1[(m, k, ni_)], tuple) and attach1[(m, k, ni_)][0] == 'F1': pos[attach1[(m, k, ni_)]] = p_; stats['L1 fringe instance left unattached'] += 1
                 for k, inf in sorted(ks.items()):
                     if (m, k) in kx_of:                      # kept as it was: same link, same outer instances
@@ -1563,14 +1937,14 @@ def main():
                         if (l.get('raw') or {}).get('kind') in (4, 6): fl |= 0x400     # member flags follow the target, as in list 4
                         mem += struct.pack('<HH', k | (0x8000 if rev else 0) | fl, ci); memfl[i] = fl & 0x6000
                         if L1.get('flags') and fl & 0x6000 == 0x4000: continue           # f2 and shape: the forward carriageway
-                        f2 += l['f2']
+                        f2 += mem_f2(i)
                         pts = l['pts'][::-1] if rev else l['pts']
                         poly += pts if not poly else pts[1:]
                     l0 = links[L1['members'][0][0]]
                     sel = simplify(poly, 60.0)[1:-1]
                     pl = b''.join(struct.pack('<hh', *node_xy(M, p)) for p in sel)
                     L = {3: mem, 5: pl}
-                    rec = (l0['f0'] & 0xff | (l0['f0'] & 0x300), l1f1[j], min(0xffff, f2), 0x100)
+                    rec = (l0['f0'] & 0xff | (l0['f0'] & 0x300), l1f1[j], max(1, min(0xffff, f2)), 0x100)
                     if L1.get('kept'):                       # the card's record: its copies outside hold the same values
                         inf = FR1['keep'][m][L1['kept'][1]]; rec = inf['f']; L = kept_lists(inf['L']); L[3] = mem
                         if j not in l1par and inf.get('l2'): L[2] = inf['l2']
@@ -1597,6 +1971,7 @@ def main():
                     s5.append((*inf['f'], sum(1 << x for x in L), L))
                 M['s4'] = recs4; M['s8'] = b''.join(struct.pack('<hh', *p) for p in xy); M['s5'] = s5
                 M['counts'][4] = M['counts'][8] = len(recs4); M['counts'][5] = len(s5)
+                blockmodel.set_counts8(M)   # section 0 record 8: link / shape counts (the positioning library sizes clusters by it)
                 newblocks[m] = M
             for om, M0 in FR1['outer'].items():
                 M = copy.deepcopy(M0); changed = False
@@ -1614,16 +1989,25 @@ def main():
                 try: used = struct.unpack_from('<H', encode(newblocks[m]), 0)[0]
                 except Exception as ex:
                     mm = re.search(r'needs (0x[0-9a-f]+)', str(ex)); used = int(mm.group(1), 16) if mm else 0x14000
-                if used > MAXUSED: fails[m] = used / MAXUSED
+                lim_m = MAXUSED - int(FACT.get('main:%s:%d' % m, 0))     # margin learnt from a failed attempt (below)
+                if used > lim_m: fails[m] = used / lim_m
                 n5 = len(newblocks[m]['s5'])        # a link number has 10 bits: 1023 instances at most
                 if n5 > 1000: fails[m] = max(fails.get(m, 0), n5 / 1000 + 0.02); stats['main blocks over 1000 links (pruned)'] += 1
             log(f'round {it}: L1 links {len(l1links)}; main blocks too big:', {m[1]: round(r, 2) for m, r in fails.items()})
             if not fails: break
+            # The links left out for size are joined back when they join islands to level 1, and the same ones came
+            # back round after round (chunk 103 once merge_links was fixed: 4,988 level-1 links from round 5 to 39, a
+            # main block 7 % too big). Once a round changes nothing, the links left out for size stay out of the joins:
+            # the islands they joined are dropped instead.
+            if fit_prev[0] == (len(l1links), tuple(sorted(fails))): fit_stall[0] = True
+            fit_prev[0] = (len(l1links), tuple(sorted(fails)))
             for m, r in fails.items():
                 cand = sorted((l1rank(i), i) for i in l1set - kx_mem - l2mem if sub[links[i]['blk']] == m and l1rank(i) is not None)
                 k = max(1, int(len(cand) * min(0.4, (1 - 1 / r) * 0.6 + 0.03)))
                 l1set -= {i for _, i in cand[:k]}
-            l1set = (connect_l1(prune(l1set - kx_mem - l2mem - ki_mem, kx_mem | l2mem | ki_mem), kx_mem | l2mem | ki_mem) | kx_mem | l2mem) - ki_mem; log('level-1 network joined', dict(L1JOIN))
+                if fit_stall[0]: fit_out.update(i for _, i in cand[:k])
+            if fit_stall[0]: stats['level-1 links left out to fit, not joined back'] = len(fit_out)
+            l1set = (connect_l1(prune(l1set - kx_mem - l2mem - ki_mem, kx_mem | l2mem | ki_mem), kx_mem | l2mem | ki_mem, nojoin=frozenset(fit_out)) | kx_mem | l2mem) - ki_mem; log('level-1 network joined', dict(L1JOIN))
         else:
             raise SystemExit('level-1 network does not fit')
         stats['main blocks'] = len(mains); stats['L1 links'] = len(l1links)
@@ -1762,14 +2146,23 @@ def main():
             fr_no = nonown.get(b, [])
             ext, extidx = plan_ext[b]
             halo_nodes = [n for i, ni in ext if inst_kind[(b, i)] in (4, 6) for n in (links[i]['a'], links[i]['b'])]
-            nodes_here = list(dict.fromkeys([n for i in ids for n in (links[i]['a'], links[i]['b'])] + halo_nodes + [('F', b, q) for k, inf in fr_no for q, fl in inf['nodes']]))
+            # the kept original copies/externals stand at the graph's node for their place (fc): a node on a block
+            # border is one graph node, named after one of the blocks that store it. Named after their own block, they
+            # got a second node at the same place in chunked builds, and a copy whose node lacks the other links stops
+            # the search there (the A-23 at the Monrepos pass: a kept copy alone on its node, Monrepos -> Nueno went
+            # round by Jaca, Pamplona and Zaragoza).
+            nodes_here = list(dict.fromkeys([n for i in ids for n in (links[i]['a'], links[i]['b'])] + halo_nodes + [fc(('F', b, q)) for k, inf in fr_no for q, fl in inf['nodes']]))
             nidx = {n: k for k, n in enumerate(nodes_here)}
             xy = [node_xy(M, pos[n]) for n in nodes_here]
             recs4 = []
             for n in nodes_here:
                 arms = []
                 for i, e in by_node[n]:
-                    if i in own: arms.append((own[i] | (0x8000 if e else 0), i, e))
+                    # a node arm carries the target's kind, as list 4 does: 0x800 for a copy (kind 4/6). Kept original
+                    # copies are stored among the block's own links and lacked it (2,368 + 1,054 arms in three chunks;
+                    # on the card every arm to a copy has it). A route from the Monrepos pass south to the node where
+                    # such a copy met the next chunk's block went round by Jaca, Pamplona and Zaragoza.
+                    if i in own: arms.append((own[i] | (0x800 if links[i]['f0'] >> 13 in (4, 6) else 0) | (0x8000 if e else 0), i, e))
                     elif i in extidx:
                         kind = inst_kind[(b, i)]
                         if kind in (5, 7) and n != ext_node[(b, i)]: continue   # an external has one node here
@@ -1779,7 +2172,7 @@ def main():
                     p = links[i]['pts']; heads.append(heading(p[0], p[1]) if e == 0 else heading(p[-1], p[-2]))
                 for k, inf in fr_no:                       # kept original copies/externals at this node
                     for q, fl in inf['nodes']:
-                        if ('F', b, q) == n:
+                        if fc(('F', b, q)) == n:
                             arms.append((remap[(b, k)] | fl, None, None))
                             tb = card.key_block(M['s3'][inf['ents'][0][1] - 1][0][:8]) if inf['ents'] else None
                             c_ = centre(tb) if tb and tb[0] else None
@@ -1872,6 +2265,7 @@ def main():
                 print('  over 1023 links', b, len(s5), 'own', len(ids), '- fewer own links next time'); raise Retry
             M['s4'] = recs4; M['s8'] = b''.join(struct.pack('<hh', *p) for p in xy); M['s5'] = s5
             M['counts'][4] = M['counts'][8] = len(recs4); M['counts'][5] = len(s5)
+            blockmodel.set_counts8(M)   # section 0 record 8: link / shape counts (the positioning library sizes clusters by it)
             for x in (6, 7, 9):
                 if x in M['counts']: M['counts'][x] = 0; M[f's{x}'] = b'' if x == 6 else []
             newblocks[b] = M; stats['detail blocks'] += 1; stats['own links'] += len(ids); stats['external links'] += len(ext)
@@ -2148,8 +2542,8 @@ def main():
             # limit, thin the shape points (list 5, 4 bytes each; the card keeps one every ~1.5 km) of its links with
             # the most, keeping every other one, until it fits. Shape points carry no cost.
             thin = 0
-            while f == 'nav00001.dat' and used > size_limit(f) and thin < 8:
-                thin += 1; need = used - size_limit(f) + 16; got_ = 0
+            while f == 'nav00001.dat' and used > MAXUSED_L2 and thin < 8:     # thin to the card's largest first
+                thin += 1; need = used - MAXUSED_L2 + 16; got_ = 0
                 cand = sorted(((len(l[5][5]), k) for k, l in enumerate(M['s5']) if isinstance(l[5], dict) and isinstance(l[5].get(5), bytes) and len(l[5][5]) >= 8),
                               reverse=True)
                 for n_, k in cand:
@@ -2164,12 +2558,18 @@ def main():
             if f == 'nav00001.dat': stats['level-2 block size max'] = max(stats.get('level-2 block size max', 0), used)
             # a main block passes each round below MAXUSED, then grows a little as groups are closed (chunk 61:
             # 0xe15c); the retry only trims detail blocks, so at writing it may use up to the card's largest block
-            lim = MAXUSED_L2 if (f, P) in mains else size_limit(f)
+            # an outer block (not regenerated, rewritten for its instance groups) has nothing to trim either (chunk 21:
+            # a Valencia block grew from 0xdf80 to 0xe00c): the same limit
+            lim = size_limit(f) if f == 'nav00001.dat' else MAXUSED_L2 if (f, P) in mains or (f, P) not in inset else MAXUSED
             if (f, P) in mains and used > MAXUSED and used <= lim: stats['main blocks above MAXUSED (up to the card largest)'] += 1
             if used > lim:
                 stats['blocks larger than the size limit'] += 1; print('  too big', f, P, hex(used), '>', hex(lim)); bad_out = True
                 if f == 'nav00001.dat': raise SystemExit(f'level-2 block {P} needs {used:#x} > {size_limit(f):#x}: budgets do not reach it')
-                if (f, P) not in mains:
+                if (f, P) in mains:
+                    # it grew after the level-1 rounds (groups closed, border nodes joined): next attempt, the rounds
+                    # keep it that much further below MAXUSED (chunk 52: 0xe63c after passing the rounds)
+                    FACT['main:%s:%d' % (f, P)] = FACT.get('main:%s:%d' % (f, P), 0) + used - lim + 0x100
+                else:
                     # the estimate leaves out copies and externals: a budget above it trims nothing, and lowering it
                     # 3 % a time took 8 attempts on a Canary Islands block. Go below the estimate at once, by the excess.
                     r = MAXUSED / used * 0.98; e = TRIM_EST.get((f, P))

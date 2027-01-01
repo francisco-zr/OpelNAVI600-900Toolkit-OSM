@@ -66,6 +66,17 @@ for b, M in models.items():
             outside = [nb(M, ni) for t, ni in (struct.unpack_from('<HH', l[5].get(4, b''), 4 * j) for j in range(len(l[5].get(4, b'')) // 4)) if not t & 0x400]
             if outside and all(o not in models for o in outside): continue
             bad['copy/external not named by any own link'] += 1; ex['unnamed'].append((b, k, hex(l[0])))
+# node arms carry the link's kind in bits 10-11 (own 0, copy 0x800, external 0xc00) and own links come first in
+# section 5: no exception on the card
+for b, M in models.items():
+    ks = [l[0] >> 13 for l in M['s5']]
+    if 0 in ks and any(k for k in ks[:ks.count(0)]): bad['block with copies or externals before its own links'] += 1; ex['order'].append(b)
+    for i, r in enumerate(M.get('s4') or []):
+        for t in r[4] or []:
+            k = t & 0x3ff
+            if not 1 <= k <= len(ks): continue
+            want = 0 if ks[k - 1] == 0 else 0x800 if ks[k - 1] in (4, 6) else 0xc00
+            if t & 0xc00 != want: bad['node arm whose bits 10-11 do not match the link kind'] += 1; ex['arm bits'].append((b, i, hex(t), ks[k - 1]))
 # groups (instances connected through list 4) must describe one physical link: on the card every member has the
 # owner's class byte (3 exceptions in 150,342 groups), a copy has the owner's length and one-way bits, and an
 # external has one local node

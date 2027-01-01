@@ -171,6 +171,20 @@ earth as 40,000 km round), not the `2.3887 m` of the length summary: one factor 
 1,288 links of the 18 identical trips, and 40,000 / 40,075 = 0.99813. With this model the time of each of
 the 19 radio routes, costed on the generated graph, equals the radio's summary to the second.
 
+**Crossings count before cost.** The search compares two ways to the same link first by a small counter and only
+then by cost (`0x2a266c`: counter, then cost, then a third value; lower wins). The counter travels with each
+label (6 bits, stored at bits 19–24 of the label word `+0x10`) and has three 2-bit fields, each capped at 3
+(search core `0x2f9200`–`0x2f9460`):
+- bits 2–3: steps between a restricted and an unrestricted link, and, between two links of the same kind, steps
+  into or out of class 7. Restricted means `f1` bits 10–11 (service road, pedestrian street) or a restricting
+  attribute (`0x2f6c9c`, `0x2a8154`);
+- bits 0–1: steps off a link with `f1` bit 3 onto one without it (only in one search mode);
+- bits 4–5: steps from a block with flag bit 0 (`+4`) into one without it.
+So the radio does not leave the streets for a service road and come back, even where that saves time: on
+generated Tortosa blocks it drove 146 s and 7 s longer on two trips rather than use a few one-way service roads,
+and clearing `f1` bit 10 in a copy of the blocks gave the reference router's routes. `gen_route_test.py` counts
+the restricted and class-7 steps (`crossing`) and searches by (count, cost).
+
 **No link twice.** A route does not use the same link twice, except to turn round on it at once (link back,
 then the same link forward). On generated data a flat search turned round by driving out along a road, round a
 service road and back along the same road; the radio took a dearer route without the loop (2 trips), and a
@@ -218,10 +232,12 @@ What this means for the route:
 
 - Detail roads are used only inside the selected detail blocks. Blocks overlap, so a road counts
   if any of its copies lies in one of them.
-- Everywhere else the route uses main-road (level-1) links. A level-1 link costs as much as its
-  member detail links, plus the turns between them. Its member list can skip short pieces, and the
+- Everywhere else the route uses main-road (level-1) links. In the final route time a level-1 link costs as
+  much as its member detail links, plus the turns between them. Its member list can skip short pieces, and the
   short connector roads between two level-1 links appear in no member list. The radio counts both
-  inside the level-1 link.
+  inside the level-1 link there. The search itself costs a level-1 or level-2 link by its own f2 (kept at
+  `+0x24` of the converted record), which on the card leaves out the links inside junction areas (`f1` bit 13,
+  see `sd_map_format.md`).
 - A detail-only search therefore finds routes the radio cannot see. On one 12.6 km trip it found a
   route 20 s faster through a block the radio had not loaded.
 
