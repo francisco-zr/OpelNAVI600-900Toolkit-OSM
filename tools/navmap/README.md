@@ -223,17 +223,18 @@ s and about 1.5 GB of memory; `gen_route_test.py` runs as many processes as free
     the others before a lower cost (`procnav_emu_README.md`, "Crossings count before cost").
 - The radio's route list is a linked list (`rcalc/route_list.py`); with both start directions it holds one
   route per direction.
-- Iberia (2027-01-01): the generator runs chunk by chunk over the whole peninsula (`gen/bench.py`,
-  `gen/gen_iberia.py`). On the 18-chunk bench built from the card (`cbench11`), all 56 trips finish (45/45 and
-  11/11), most within 0.8–1.2× the card's time. A level-1 link's `f2` now equals the sum of the `f2` of the members
-  in its `list 3` (junction-area `f1` bit-13 links are left out of `s3mem`), and level-2 `f2` outliers shrank against
-  `cbench10` (`<0.5×` 127 → 66, `>=2×` 96 → 46, `1.25–2×` 144 → 102). The full map is not built yet. Open (details
-  and pitfalls from `cbench12`–`cbench14` in `PLAN.md`):
-  - some level-2 links still have far too long (or short) `f2`; `344064:125` near Sant Cugat failed its course over
-    a 1.8 km non-member interchange gap and kept the card's `f2`;
-  - Buñol → Valencia 1.41× (level-1 route detours north via Llíria; incomplete level-1 copy nodes suspected),
-    Ronda 1.68× (detour plus `A-397` class: `primary A-3xx` calibrated ~100 % class 1 on the card), Tolosa 1.26×,
-    Girona → Vic 1.32×.
+- Iberia (2027-01-02): the generator runs chunk by chunk over the whole peninsula (`gen/bench.py`,
+  `gen/gen_iberia.py`). On the 18-chunk bench built from the card (`cbench18`), all 56 trips finish (45/45 and
+  11/11), most within 0.8–1.2× the card's time. A level-1 link's `f2` equals the sum of the `f2` of the members
+  in its `list 3` (`s3mem` leaves out junction-area `f1` bit-13 links), level-1 owners avoid class 5/6 links as on
+  the card (reclassed to class 3), level-2 `f2` outliers shrank against `cbench10` (`<0.5×` 127 → 66, `>=2×` 96 → 46,
+  `1.25–2×` 144 → 102), and the eight `primary A-3xx` refs that are class 1 on the card get class 1 (`A3_CLASS1`).
+  The full map is not built yet. Open (details, exact traces and failed experiment pitfalls in `PLAN.md`):
+  - level-2 courses are fragile: changing `level2` guide splitting or course paths made 4 trips into Valencia-Nord
+    fail (level-2 connector `list 3`/`list 2` membership lost for the level-1 links its `D1` search pops, so later
+    stages get 0 seeds); some level-2 `f2` remain outliers and `344064:125` failed its course (kept card's `f2`);
+  - Buñol → Valencia 1.41× (level-1 route detours via Llíria), Ronda 1.57× (was 1.68×; still a long detour in km),
+    Tolosa 1.26×, Girona → Vic 1.23× (was 1.32× in `cbench11`, 1.22× in `cbench10`).
 - Open:
   - Some blocks drop real roads to keep the original block size. The fix is to resize blocks, which changes
     their keys in sections 1/2/3, in other tiles and in `map/*.tci`.

@@ -1381,10 +1381,16 @@ def main():
         l1set = (connect_l1(prune(l1set - kx_mem - l2mem - ki_mem, kx_mem | l2mem | ki_mem), kx_mem | l2mem | ki_mem) | kx_mem | l2mem) - ki_mem; log('level-1 network joined', dict(L1JOIN))
         l1trace('after join', l1set)
         prom = l1set & utert
-        for i in prom: links[i]['f0'] = (links[i]['f0'] & ~0xff) | 0x33
+        # On the card level-1 owners have only classes 0-3 (0 links with f0 & 7 >= 5 checked across thousands of
+        # owners). Links forced onto level 1 by level-2 courses (l2mem) or added by island joining include class-5
+        # streets (f0 0x75) that level2 then lists in level-2 list 3. Reclass them to class 3, like prom above, without
+        # changing l1set membership (so level-1 chains, list 2/3 membership and level-2 courses stay the same).
+        recls5 = {i for i in l1set if not links[i].get('raw') and links[i]['f0'] & 7 >= 5}
+        for i in prom | recls5: links[i]['f0'] = (links[i]['f0'] & ~0xff) | 0x33
+        stats['level-1 class-5/6 links reclassed to class 3'] = len(recls5 - prom)
         stats['tertiary links without a number on level 1 (class 3)'] = len(prom)
         stats['tertiary links without a number left off level 1 (class 5)'] = len(utert - prom)
-        if prom:                                   # links are numbered in class order in each block
+        if prom or recls5:                         # links are numbered in class order in each block
             per = collections.defaultdict(list)
             for l in links: per[l['blk']].append(l['id'])
             num = {}
