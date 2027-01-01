@@ -43,6 +43,10 @@ L1_CLASSES = {0x00, 0x11, 0x22, 0x33}
 # comment at cx_key); once the whole region is generated no original junction is left.
 CX_NODES = bool(os.environ.get('CX_NODES'))
 SEC_CLASS2 = {'C', 'N', 'CM', 'AC', 'ER', 'T'}
+# Andalucía's A-3xx roads tagged highway=primary that are class 1 on the card (~80–95 % of paired km class 1 and
+# ~0 km class 2 per ref: A-306, A-307, A-364, A-374, A-375, A-384, A-394, A-397). The other primary A-3xx refs
+# (A-301/304/308/309/330/334/339/357/383/392) are ~85–97 % class 2 on the card and keep CLASS['primary'] = 0x22.
+A3_CLASS1 = {'A-306', 'A-307', 'A-364', 'A-374', 'A-375', 'A-384', 'A-394', 'A-397'}
 CELL = 0.0005
 
 
@@ -431,6 +435,7 @@ def link_attrs(l, urban_fn):
     # secondary: class 2 on regional and national roads (C- 93 %, N- 99 %, CM- 58 %, AC- 53 %, ER- 55 %, T-331),
     # class 3 on provincial ones (CV- 92 %, BU- 80 %, SO-, LV-, BP- all class 3)
     if hw == 'secondary' and pre in SEC_CLASS2: cls = 0x22
+    if hw == 'primary' and (t.get('ref') or '') in A3_CLASS1: cls = 0x11
     # tertiary: with a road number class 3 (about 60 %), without one mostly a town street, class 5 (55 %, 35 % class 3)
     if hw == 'tertiary' and not pre: cls = 0x75
     f0 = cls | (0x200 if t.get('junction') in ('roundabout', 'circular') else 0) | (0x100 if hw.endswith('_link') else 0)
