@@ -2679,6 +2679,15 @@ def main():
             json.dump(FACT, open(FPATH, 'w'), indent=0)
             print('some blocks did not fit: nothing written; smaller budgets saved in', FPATH); raise Retry
         # new sizes and pages: every key naming a changed block, in all tile files and in the display map's .tci
+        # level-3 f2 sync: patch only f2 words in place in nav00001.dat via base (same block size -> same key, no moves)
+        l3_raw = card.file(level2.L2FILE)[0]
+        for P3, b3new in level2.l3_f2_block_patches(card, l2blocks, stats).items():
+            w03 = struct.unpack_from('<H', l3_raw, P3)[0]
+            assert len(b3new) == w03
+            buf3 = over.setdefault(level2.L2FILE, bytearray(l3_raw))
+            assert bytes(buf3[P3:P3 + w03]) == l3_raw[P3:P3 + w03]   # L3 block was not patched by patch_list4
+            buf3[P3:P3 + w03] = b3new
+            stats['bytes used'] += w03; stats['bytes original'] += w03
         files_out, tci_out, moves, keys = relink.relink(enc, navpaths.RNW, relink.map_dir(navpaths.RNW), base={f: bytes(b) for f, b in over.items()}, log=log)
         for f, b in files_out.items(): open(os.path.join(outdir, f), 'wb').write(b)
         if tci_out:

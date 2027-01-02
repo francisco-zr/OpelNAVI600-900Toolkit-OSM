@@ -32,7 +32,9 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
   `cbench12`–`cbench14` (earlier failed experiments, 4 trips into Valencia-Nord) had their heavy trees removed to save
   disk after recording results in logs and `PLAN.md` (`_gen.log`/`_trips.log` kept). **Latest verified reference:
   `cbench18`** (`s3mem` + `A3_CLASS1` + level-1 class-5/6 reclass to class 3, 45/45 + 11/11 trips, Ronda 1.57×,
-  Girona→Vic 1.23×).
+  Girona→Vic 1.23×); **latest verified reference `cbench19`** (`753e68b`, `cbench18` + level-1 bridge copies:
+  56/56 trips, level-2 `f2` identical to `cbench18`, unblocks `level2` course changes on the 4 Valencia-Nord
+  trips).
 - One chunk (blocks only): `init` a new dir, copy that chunk's pkl, run `gen <d> cells N` (1–3 min). Trip results on a
   partial rebuild over another tree inherit that tree's seams; `bench.py` trips on it are indicative only.
   Note: to reproduce a bench's chunk N byte-for-byte, run its preceding chunks in plan order first (e.g. `6 7 10`, not
@@ -132,8 +134,61 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
        - Tortosa `rnw_v22` (bridge only): 1849/1849 converter, `level-1 parents` 121,276 agree / 52 carriageway bits (as
          `rnw_v21`), unknown neighbour index 128 and unnamed copies 106 unchanged, routes **21/21, 18 same + 1 exact tie,
          −3..+55 s (second-identical to `rnw_v21`)**; unit tests 48/48.
-       - Full 18-chunk bench from card with bridge only + `HEAD` level2 (`cbench19`) running against control `cbench18`
-         (exact `HEAD` without bridge): result pending (`cbench19_trips.log`).
+       - **Full 18-chunk bench `cbench19` (bridge only, `HEAD` level2) verified from card in plan order**: all 18 chunks
+         converter-accepted (`{'ok': 275..328}` each), **45/45 + 11/11 (56/56) trips finish** (114 s / 25 s batches),
+         level-2 owner `f2` bins identical to `cbench18` (`<0.5x` 66, `0.8-1.25x` 5,268, `>=2x` 46), only 2 of 56 trips
+         changed vs `cbench18` (`Estepona->Marbella` 1698 -> 1676 s 0.90x; `Irun->Donostia` 1338 -> 1343 s 0.98x).
+         Committed as **`753e68b`** on top of `96d1395` (committed before `chain40` was put into `level2.py`).
+
+         **Offline `level2.plan` sweep harness (~100 s for 5 variants across all 18 chunks, 6 subprocess workers)**:
+         exact pre-chunk hardlink trees per chunk built from a reference bench's `out/` last-writer-before-N rule
+         (`make_l2_pre_trees.py` verified `mains == gen.pkl['mains']` and `is_block`), then `level2.targets` +
+         `level2.plan` per `(variant, chunk)` in separate Python processes, comparing detail-course `fw` length proxy
+         (`sum(links[i]['f2'])*2.389`) vs card L2 `f2`, jumps, fails and `dt_plan`. On `cbench19` pre-chunk bases
+         (`kept_groups={}` proxy, ~1,600 rebuilt targets): `head` `<0.5` 51, `0.8-1.25` 1,143, `>=1km >1.25x` 92,
+         `>=1km <0.5x` 12, fails 45, jumps 860, plan 6.7 s/chunk; `chain40` (member-boundary cuts >40 m between
+         detail-member polylines, >=2 pts each side) `<0.5` **2**, `0.8-1.25` **1,352**, `>=1km >1.25x` **34**,
+         `>=1km <0.5x` **1**, `>=2` **16** (vs 33), fails **21**, plan **1.6 s/chunk**, jumps 1,285 (`(None, False)`
+         between split pieces). Replacing inter-piece jumps with `net.path` detail paths (`chain40_join`) made long
+         courses detour (`>=1km >1.25x` 128) — rejected. `course_whole` concatenates `sub` in forward piece order for
+         `bw` too although each piece's `bw` is already in reverse direction; `bwfix` alone changed `fw` proxy negligibly.
+         Repo `level2.py` clean `chain40` (`_Guide(list)` carrying `.cuts` from `guide_of`, `split_guide_gaps` reading
+         `getattr(g, 'cuts', ())`) verified **100 % identical `level2.plan` `owners`** to tested `chain40` on all 18 chunks,
+         **but rejected for commit on real trips**: `chain40` + bridge (`level2` reverted to `HEAD` afterwards; `cbench20`
+         partial stopped and heavy tree deleted, logs kept in `cbench20_gen.log` / `iso_kept_logs`) worsened real routes
+         despite the proxy gains (`Valencia-Nord->Gandia` 1.02 -> 1.21x, several Valencia approaches slower, La Linea and
+         Estepona worse in chunk 103; isolated `f2` outliers such as `k=152` 237 -> 1,462 m). Tortosa `chain40` + bridge
+         (`rnw_v23`) gave 1849/1849 converter and 21/21 radio but 16 same + 1 tie and `-9..+106 s` (worse than `rnw_v22`
+         parity). `chain40` also left a 5-link isolated `s4` island in `TM` on chunk 21 (causing the 4 Valencia failures
+         before bridge copies). Adding `sub[::-1]` for `bw` in `course_whole` (`bwfix` — `bw` pieces are already reversed,
+         concatenating `sub` forward zig-zags) cured Tolosa under `chain40` (4,363 -> 1,770 s = 1.08x vs `HEAD` 1,773 s);
+         **`HEAD` `level2` + `bwfix` alone is still untested** (clean low-risk candidate). `seqfill` (inserting `j` links
+         to sew `seq` gaps) and `pc50`/`pc75` (partial-`j` overlap filters) were also tested and rejected (worse La Linea /
+         Valencia, or ~no effect).
+
+         **Level-3 network layer in `nav00001.dat` (newly mapped)**: ProcNav climbs levels 0..3 (`L*0 <- L*1 <- L*2 <-
+         D*3 <- D*2 <- D*1 <- D*0`; `procnav_emu_README.md`). `nav00001.dat` has 32 link blocks: **30 level-2 blocks**
+         (section-2 children are level-1 main blocks outside `nav00001.dat`; rebuilt by `level2` via `P2`) and **2 level-3
+         blocks** (section-2 children are the level-2 blocks inside `nav00001.dat`; never rebuilt). On the card every
+         level-2 owner `f2` equals the `counted` sum of its `list 3` members' `f2` across `list 4` group instances (kinds
+         0/4/6, excluding flags `0x4000`/`0x400` and non-kind-0 members): **5,012/5,012** exact; level 3 **526/529** exact
+         (3 native exceptions). `level2` changes level-2 `f2` but never refreshes level-3 `f2`: in both `cbench18` and
+         `cbench19`, level-3 `f2 == member sum` drops to **407/529** (122 stale level-3 `f2` while the radio searches
+         `D*3`). Also 22 extra level-2 `kind 0` owners have `f2 == 0` vs card (54 vs 32 on card; level-3 links pointing to
+         one such member get member sum 0). Fix (`level2.l3_f2_block_patches`, called just before `relink` in
+         `gen_region.py`): patch only level-3 `f2` `u16` words in place in `nav00001.dat` via `over`/`base` (same block
+         size -> same block keys, zero `relink` moves; the 3 native groups and `sum == 0` groups left alone). Verified:
+         on pristine card it patches 0 links (reproduces the exact card rule and finds the exact 3 native exceptions);
+         on `cbench19` it updates 114 groups / 117 link words (`f2 == member sum` strict rises from 407/529 to 520/529,
+         the remaining 9 being the 3 native + 1 u16 overflow sum 65,819 -> 65,535 + 5 with L2 member `f2 == 0`). Firmware
+         converter accepts both patched L3 blocks and its converted output carries the new `f2` (140 and 36 bytes differ).
+         A/B of all 56 trips on `cbench19` tree vs the same tree with only these L3 `f2` words patched (112 runs, 5 procs):
+         **56/56 finish in both, 56/56 byte-identical resistance and route results** — level-3 `f2` is not a trip-cost
+         driver (`D*3` bounds the corridor, `D*2`/`D*1` choose with L2/L1 costs), so this is a pure format-consistency fix
+         with zero route regressions. Also noted for later (open): `level2` leaves `level-1 link in two level-2 links`
+         at 300 summed over the 18 chunks (on card 0), and in `cbench19` 305 L2 `list 3` member entries (vs 0 of 16,129 on
+         card) point to an L1 link whose `list 2` names a different L2 link (`par.setdefault(j, v)` keeps only the first
+         L2 parent of an L1 link listed in several L2 courses).
 
    - **Level-1 links of class 5/6 (`f0` `0x75`/`0x76`)**: card level-1 owners have ONLY classes 0–3 (0 of class 5/6 in card
      histograms; only `0x0/0x10/0x11/0x20/0x22/0x33/0xa2` low bytes). Our level 1 has class-5 streets (`0x75` — 152 owner

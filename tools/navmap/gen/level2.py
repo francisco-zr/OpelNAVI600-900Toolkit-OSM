@@ -919,3 +919,143 @@ def rehome(owners, links, sub, ranges, areas, maxlen=2000.0):
                 for d, i2 in near:
                     if fits(links[i2]['blk'], [i]): links[i]['blk'] = links[i2]['blk']; moved += 1; break
     return moved
+
+
+_L3_NATIVE_ANOM = {}
+
+
+def _l3_blocks_and_groups(rnw_card):
+    """Level-3 blocks of nav00001.dat: those whose section-2 children are themselves blocks of
+    nav00001.dat (level-2 blocks' section-2 children are level-1 main blocks outside nav00001.dat).
+    Returns (blocks {P: model}, header lon/lat {P: (lon, lat)}, list-4 instance groups [(P, k), ...])."""
+    _, H, _ = rnw_card.file(L2FILE)
+    blocks = {}; hls = {}
+    for P, h in sorted(H.items()):
+        if 5 not in h['secs'] or 2 not in h['secs']: continue
+        M = rnw_card.model(L2FILE, P)
+        if not M.get('s5'): continue
+        kids = [rnw_card.key_block(hd[:8]) for hd, tl, pay in M.get('s2', [])]
+        if kids and all(k and k[0] == L2FILE for k in kids):
+            blocks[P] = M; hls[P] = (h['lon'], h['lat'])
+    parent = {}
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x: parent[x] = parent[parent[x]]; x = parent[x]
+        return x
+    for P in blocks:
+        M = blocks[P]
+        s3k = [rnw_card.key_block(hd[:8]) for hd, tl, pay in M.get('s3', [])]
+        for k in range(1, len(M['s5']) + 1): find((P, k))
+        for k, l in enumerate(M['s5'], 1):
+            b4 = l[5].get(4, b'')
+            for q in range(0, len(b4), 4):
+                t, ni = struct.unpack_from('<HH', b4, q)
+                if 1 <= ni <= len(s3k) and s3k[ni - 1] and s3k[ni - 1][0] == L2FILE:
+                    tp = s3k[ni - 1][1]; tk = t & 0x3ff
+                    if tp in blocks and 1 <= tk <= len(blocks[tp]['s5']):
+                        ra, rb = find((P, k)), find((tp, tk))
+                        if ra != rb: parent[rb] = ra
+    gr = collections.defaultdict(list)
+    for P in blocks:
+        for k in range(1, len(blocks[P]['s5']) + 1): gr[find((P, k))].append((P, k))
+    return blocks, hls, list(gr.values())
+
+
+def _l3_group_member_sum(mems, blocks, child_model_fn, key_block_fn):
+    """Card rule for a level-3 link's f2: sum of member level-2 f2 over its instances (kinds 0/4/6),
+    leaving out list-3 entries with flags 0x4000 or 0x400 and non-kind-0 member links."""
+    s = 0
+    for ip, ik in mems:
+        M = blocks[ip]; l = M['s5'][ik - 1]
+        if l[0] >> 13 not in (0, 4, 6): continue
+        kids = [key_block_fn(hd[:8]) for hd, tl, pay in M.get('s2', [])]
+        b3 = l[5].get(3, b'')
+        for q in range(0, len(b3), 4):
+            t, ci = struct.unpack_from('<HH', b3, q)
+            if not (1 <= ci <= len(kids)): continue
+            m = kids[ci - 1]
+            if not m or m[0] != L2FILE: continue
+            mm = child_model_fn(m)
+            kk = t & 0x3ff
+            if not mm or not (1 <= kk <= len(mm.get('s5', []))): continue
+            ml = mm['s5'][kk - 1]
+            if (t & 0x4000) or (t & 0x400) or ml[0] >> 13 != 0: continue
+            s += ml[2]
+    return s
+
+
+def _native_l3_anomalous(pristine_ibe):
+    """{(block header (lon, lat), owner k)} of level-3 groups on the untouched card whose f2 differs
+    from their member sum (3 groups on IBE). Keyed by header lon/lat + owner link index, not page,
+    so page moves do not matter."""
+    if pristine_ibe in _L3_NATIVE_ANOM: return _L3_NATIVE_ANOM[pristine_ibe]
+    import gen_region as _gr
+    import rnwdec2 as _r2
+    old_d, old_r2 = _gr.D, _r2.D
+    try:
+        _gr.D = pristine_ibe; _r2.D = pristine_ibe
+        pc = _gr.Card()
+        blocks, hls, groups = _l3_blocks_and_groups(pc)
+        anom = set()
+        for mems in groups:
+            own = [x for x in mems if blocks[x[0]]['s5'][x[1] - 1][0] >> 13 == 0]
+            if len(own) != 1: continue
+            op, ok = own[0]; of2 = blocks[op]['s5'][ok - 1][2]
+            if not of2: continue
+            if _l3_group_member_sum(mems, blocks, lambda m: pc.model(*m) if m else None, pc.key_block) != of2:
+                anom.add((hls[op], ok))
+    finally:
+        _gr.D, _r2.D = old_d, old_r2
+    _L3_NATIVE_ANOM[pristine_ibe] = anom
+    return anom
+
+
+def l3_f2_block_patches(card, l2blocks, stats):
+    """In-place byte patches for level-3 link f2 in nav00001.dat after level-2 f2 changes.
+
+    Returns {P_l3: patched_block_bytes_of_len_w0}. Only the f2 u16 of level-3 links (kinds 0/4/6)
+    changes; list 3, list 4, nodes and block size stay byte-identical to the card/input, so block
+    keys do not change and relink never moves a level-3 block. Native card exceptions keep their f2.
+    Level-2 member f2 come from l2blocks (already rebuilt by level2.build for this chunk) and from
+    the input card for level-2 blocks not rebuilt in this chunk."""
+    pristine = os.environ.get('OPELNAVI_PRISTINE_IBE') or os.path.join(navpaths.DATA, 'unpacked', navpaths.CARD, 'cryptnav', 'data', 'data', 'rnw', 'CCP', 'IBE')
+    native_anom = set()
+    if os.path.isdir(pristine):
+        native_anom = _native_l3_anomalous(pristine)
+    blocks, hls, groups = _l3_blocks_and_groups(card)
+    if not blocks: return {}
+    def child_model(m):
+        if not m: return None
+        if m in l2blocks: return l2blocks[m]
+        return card.model(*m)
+    d, H, span = card.file(L2FILE)
+    out = {}; o5_of = {}; n_groups = 0; n_updated = 0; n_patched_links = 0
+    for mems in groups:
+        own = [x for x in mems if blocks[x[0]]['s5'][x[1] - 1][0] >> 13 == 0]
+        if len(own) != 1: continue
+        op, ok = own[0]
+        if not blocks[op]['s5'][ok - 1][2]: continue
+        if (hls[op], ok) in native_anom:
+            stats['level-3 native f2 exceptions left unchanged'] += 1; continue
+        n_groups += 1
+        nf = min(0xffff, _l3_group_member_sum(mems, blocks, child_model, card.key_block))
+        if nf <= 0: continue
+        chg = False
+        for ip, ik in mems:
+            l = blocks[ip]['s5'][ik - 1]
+            if (l[0] >> 13) not in (0, 4, 6) or l[2] == nf: continue
+            if ip not in out:
+                w0 = struct.unpack_from('<H', d, ip)[0]
+                out[ip] = bytearray(d[ip:ip + w0])
+                b0 = out[ip]
+                toff = struct.unpack_from('<H', b0, 0x18)[0]; mask = struct.unpack_from('<H', b0, 0x16)[0]
+                bits = [x for x in range(16) if (mask >> x) & 1]
+                o5_of[ip] = struct.unpack_from('<H', b0, toff + 4 * bits.index(5))[0]
+            b = out[ip]
+            struct.pack_into('<H', b, o5_of[ip] + 12 * (ik - 1) + 4, nf)
+            n_patched_links += 1; chg = True
+        if chg: n_updated += 1
+    stats['level-3 groups checked for f2 sync'] = n_groups
+    stats['level-3 groups with f2 resynced to members'] = n_updated
+    stats['level-3 f2 link words patched'] = n_patched_links
+    return {P: bytes(b) for P, b in out.items()}
