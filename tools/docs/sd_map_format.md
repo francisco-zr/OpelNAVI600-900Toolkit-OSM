@@ -345,6 +345,19 @@ Sections identified so far (bit of the section mask):
 - **Level 2 (`nav00001.dat`) over level 1: the same structure one level up.** A level-2 link's list 3 names
   level-1 links (`u16 number | 0x8000 reversed | 0x2000/0x4000 carriageway`, `u16` index into the level-2
   block's section 2), in the link's direction.
+  - **List 2 of level-1 instances = inverse of level-2 list 3** (Confirmed on all level-2 blocks of IBE's
+    `nav00001.dat`: 16,129 of 16,129 member entries match exactly, and no level-1 instance is listed by more
+    than one level-2 instance). For a member entry `(t, ci)` in `list 3` of level-2 instance `(b, k)` (`k`
+    is the instance's 1-based link number in level-2 block `b`, whose `kind` in `s5` is 0, 4 or 6), naming
+    level-1 instance `(m, k1)` with `m = kids[b][ci-1]` (`s2` child main block of `b`) and `k1 = t & 0x3ff`,
+    the level-1 instance's `list 2` is a single 2-byte `u16` `v`:
+    `v = k | (0x400 if the level-2 instance's kind is 4 or 6 else 0) | (t & 0x8000)`.
+    - The `0x400` flag follows **the level-2 instance's kind** (whether `k` numbers an L2 copy or an L2
+      owner), not the L1 instance's kind: `(kind_L2, kind_L1, v & 0x7c00)` counts are `(0,0,0)` 12,897,
+      `(0,4,0)` 1,069, `(4,0,0x400)` 1,069, `(4,4,0x400)` 1,094.
+    - `(v & 0x3ff)` equals `k` on all 16,129 and `v & 0x8000` equals `t & 0x8000` on all 16,129; `list 2` is
+      always 2 bytes here. L2 `list 3` (`kind` 0/4/6 links) lists only L1 `kind` 0 and `kind` 4 instances
+      (no L1 externals).
   - **Copies list their own part.** Like level-1 instances, a level-2 copy (kind 4) lists the level-1 links
     of the children of its own level-2 block. A level-2 link along the border of two level-2 blocks' areas
     has part of its members in the owner and the rest in the copy. A generator must rebuild every instance
@@ -812,6 +825,17 @@ seen there:
 | `0x2b` | (u32 offset, u32 size) of a block in the same file (0x3d18, 4240 bytes) that the route converter needs (two tables, 97 and 100 entries) |
 | `0x2c` | (u32 offset, u32 size) of another block (0x4da8, 8736 bytes); not yet identified |
 | `0x03`, `0x11`, `0x3e`, `0x41`, `0x4d`, `0x4e`, `0x55`, `0x56`, `0x60`, `0x7c` | not yet identified |
+
+- Type `0x4d` (Open, observed on IBE 2020): `(u32 offset, u32 size)` = `(0x1f6df4, 0x68e8)` of a sub-block at
+  the end of `nav_root.dat`. Its header starts with `u32 size` (`0x68e8`), then `(u32 off, u32 count)` table
+  descriptors (`+4`/`+8` give `off = 0x2b50`, `count = 184`). The first table has 184 records of 32 bytes
+  whose first 8 bytes `(fl, sid)` are block keys (`fl = page | 0x409`, `sid = tile_hi << 16 | used size`):
+  on the card 184/184 match a block at that page in a file with that tile hi and with `w0 == sid & 0xffff`
+  (blocks of all kinds across the region: ~110 detail, ~74 main, 13 in `nav00001.dat`). `gen/relink.py` never
+  rewrites `nav_root.dat` (its `tile_files()` excludes it), so after blocks move, entries of this table point
+  at old pages/sizes (110/184 still exact on `cbench19`). During an emulated Buñol route calculation
+  (`radio_route`), the root-record lookup `0xb64b10` is never called and `conv.py` only reads `root[:0x3d18]`
+  and record `0x2b`; which component reads this `0x4d` table at runtime is Open.
 
 The firmware's route calculation builds a country table from records `0x16` and `0x39`: 0x84 bytes
 per country, keyed by u16 country code. The IBE file has 4 countries (keys 0x1d22, 0x1670, 0x5c4,

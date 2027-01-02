@@ -2422,6 +2422,17 @@ def main():
                     if new2 != has:
                         L = dict(l[5]); L[2] = new2; C['s5'][k - 1] = (*l[:4], sum(1 << x for x in L), L)
                         stats['list 2 set from level-1 membership (was %s)' % ('missing' if has is None else 'different')] += 1
+        # level-1 list 2 from level-2 list 3 (inverse rule, verified 16,129/16,129 on the card; before list4 closure
+        # so target_flags sees final list 2): l1par wrote one k for every instance and never the L2-copy 0x400 flag.
+        _l2m4l2 = {b: (l2blocks.get(b) or card.model(*b)) for b in P2}
+        _mains_set = set(mains)
+        for _m, _km in level2.l1_list2_from_l2(_l2m4l2, lambda mm: newblocks.get(mm) or card.model(*mm), card.key_block).items():
+            if _m not in _mains_set or _m not in newblocks: continue
+            _M1 = newblocks[_m]
+            for _k1, _v2 in _km.items():
+                _l = _M1['s5'][_k1 - 1]; _L = dict(_l[5]); _L[2] = struct.pack('<H', _v2)
+                _M1['s5'][_k1 - 1] = (_l[0], _l[1], _l[2], _l[3], sum(1 << x for x in _L), _L)
+                stats['level-1 list 2 set from level-2 list 3 membership'] += 1
         # outer original blocks: renumber their list4 entries that point into the regenerated blocks
         for ob, M0 in FR['outer'].items():
             M = copy.deepcopy(M0); changed = False

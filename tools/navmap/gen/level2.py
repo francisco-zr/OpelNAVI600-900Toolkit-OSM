@@ -1059,3 +1059,55 @@ def l3_f2_block_patches(card, l2blocks, stats):
     stats['level-3 groups with f2 resynced to members'] = n_updated
     stats['level-3 f2 link words patched'] = n_patched_links
     return {P: bytes(b) for P, b in out.items()}
+
+
+def l1_list2_from_l2(l2models, get_main, key_block_fn, stats=None):
+    """Card rule for list 2 of level-1 member instances (verified 16,129/16,129 on IBE card, 0 exceptions):
+    for each member entry (t, ci) in list 3 of a level-2 instance (b, k) of kind 0/4/6 in l2models, the
+    level-1 instance (m = kids[b][ci-1], k1 = t & 0x3ff) in child main block m carries list 2 =
+    k | (0x400 if the L2 instance's kind is 4/6 else 0) | (t & 0x8000)  (2 bytes).
+
+    l2models: {(L2FILE, P): model} of level-2 blocks (rebuilt and/or from the input card).
+    get_main(m) -> parsed model of main block m (or None). key_block_fn(hd8) -> block key tuple.
+    Returns {(m_file, m_P): {k1 (1-based): new_u16}} for kind-0/4 L1 instances whose list 2 should change
+    or be added. When an L1 instance is listed by several L2 instances (never on card; level2 can produce
+    overlapping courses), keeps its current list-2 k if one candidate has it, else prefers an L2 owner
+    (kinds 0 before copy kinds 4/6) and lowest k. list 3 and f2 are not touched."""
+    cand = collections.defaultdict(list)
+    for (bf, b), M2 in l2models.items():
+        if M2 is None: continue
+        kids = [key_block_fn(hd[:8]) for hd, tl, pay in M2.get('s2', [])]
+        for k, l in enumerate(M2.get('s5', []), 1):
+            pkl2 = l[0] >> 13
+            if pkl2 not in (0, 4, 6): continue
+            b3 = l[5].get(3, b'')
+            for q in range(0, len(b3), 4):
+                t, ci = struct.unpack_from('<HH', b3, q)
+                if not (1 <= ci <= len(kids)) or not kids[ci - 1]: continue
+                m = kids[ci - 1]; k1 = t & 0x3ff
+                val = (k | (0x400 if pkl2 in (4, 6) else 0) | (t & 0x8000)) & 0xffff
+                cand[(m, k1)].append((0 if pkl2 == 0 else 1, k, val))
+    out = {}; n_multi = 0; n_add = 0
+    for (m, k1), lst in cand.items():
+        if not m or not m[0]: continue
+        try: M1 = get_main(m)
+        except Exception: M1 = None
+        if M1 is None or not (1 <= k1 <= len(M1.get('s5', []))): continue
+        l1 = M1['s5'][k1 - 1]
+        if (l1[0] >> 13) not in (0, 4): continue
+        if len(lst) > 1: n_multi += 1
+        cur_b2 = l1[5].get(2, b'')
+        cur_v = struct.unpack('<H', cur_b2[:2])[0] if len(cur_b2) == 2 else None
+        pick = None
+        if cur_v is not None:
+            samek = [x for x in lst if (x[2] & 0x3ff) == (cur_v & 0x3ff)]
+            if samek: pick = min(samek, key=lambda x: (x[0], x[1]))
+        if pick is None: pick = min(lst, key=lambda x: (x[0], x[1]))
+        nv = pick[2]
+        if cur_b2 != struct.pack('<H', nv):
+            out.setdefault(m, {})[k1] = nv
+            if cur_v is None: n_add += 1
+    if stats is not None:
+        stats['level-1 instances listed by several level-2 list 3 (list 2 collision)'] = n_multi
+        stats['level-1 member list 2 added where missing'] = n_add
+    return out

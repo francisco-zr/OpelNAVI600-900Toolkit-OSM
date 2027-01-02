@@ -188,7 +188,64 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
          with zero route regressions. Also noted for later (open): `level2` leaves `level-1 link in two level-2 links`
          at 300 summed over the 18 chunks (on card 0), and in `cbench19` 305 L2 `list 3` member entries (vs 0 of 16,129 on
          card) point to an L1 link whose `list 2` names a different L2 link (`par.setdefault(j, v)` keeps only the first
-         L2 parent of an L1 link listed in several L2 courses).
+         L2 parent of an L1 link listed in several L2 courses). Refined exact card rule for L1 `list 2` (documented in
+         `sd_map_format.md`, verified 16,129/16,129 on card with 0 changes when simulated on card): for a member
+         `(t, ci)` in `list 3` of L2 instance `(b, k)` (`kind_L2` 0/4/6), the L1 instance `(kids[b][ci-1], t & 0x3ff)`
+         carries `list 2` `v = k | (0x400 if kind_L2 in (4, 6) else 0) | (t & 0x8000)` — flag `0x400` follows the **L2
+         instance's kind**, and `k` is that L2 instance's number in `b`. On `cbench19` only 20,569/21,455 member entries
+         satisfy it; deriving `list 2` from `list 3` post-hoc (586 L1 `list 2` values changed, keeping `list 3` and `f2`
+         untouched) raises exact matches to 21,155/21,455 (the residual 300 are only duplicate L2 parents of 271 L1
+         instances). Verified: on `cbench19` tree via in-place `u16` `list 2` patches (no size/key changes, 50 L1 blocks
+         patched) all 56 trips A/B **56/56 finish in both and 56/56 identical** (these `list 2` entries were not on the
+         routes' L1<->L2 transitions); converter accepts all 50 patched blocks. Implemented in the generator as
+         `level2.l1_list2_from_l2` called in `gen_region.py` on regenerated `mains` before the `list 4` closure pass
+         (586 L1 instances updated across 55 blocks when simulated on `cbench19` models, all 55 re-encoded via `encode`
+         and converter-accepted 55/55). Unit test `tools/tests/test_l1_list2.py`; 50/50 tests pass.
+
+         **Rejected candidates**: `bwfix` alone (`level2.py` `course_whole` concatenating `sub[::-1]` for `bw`, so `seq_of`'s
+         `bw[::-1]` LCS alignment and `ends`/`force` runs are not zig-zag) on pure `HEAD` `level2` tested in isolated A/B
+         over exact pre-chunk trees of `cbench19` (groups: chunks `20,21,22`, chunks `52,53`, chunk `103`; `gen_region.py`
+         `HEAD`): neutral on Valencia (14/16 identical; Sagunt -38 s, Gandia +6 s) and Tolosa groups (7/9 identical, ±13 s),
+         and **worse on chunk 103** (1/5 identical; `Estepona->Marbella` 1,676 -> 1,844 s and 25.5 -> 32.4 km, `LaLinea`
+         1,707 -> 1,728 s, `Ronda` 8,743 -> 8,756 s). Not committed.
+
+         **Buñol -> Valencia (1.41x in `cbench19`) trace findings**:
+         - Both card (2,554 s, 45.2 km) and `cbench19` (3,591 s, 50.7 km) take an **`L0 -> L1 -> L0` route** (level-change
+           markers `u4 == 0` at indices 41 and 87 on card, 54 and 161 on `cbench19`; no L2 links in the route). Card's L1
+           stretch (45 elements, L1 links in main blocks `nav28636:2326528`, `nav28437:16384/1835008`, `nav28873:16384/753664`,
+           `nav28882:557056/16384/...`, `nav29000:2506752`) follows the straight A-3 corridor (`lat ~39.437 -> 39.473`).
+           `cbench19` stays on L0 detail past `(-0.7765, 39.4317)` until `(-0.7051, 39.4672)` and then its L1 stretch (106
+           links, many tiny 7–70 m links without `list 2`) climbs north via Llíria (`lat ~39.60`) to Valencia.
+         - Search stage mapping (confirmed by `a3` set pointer at `0x2f8108` matching `glue + 0xc/0x10f0 + 0x14 +
+           0x434*lv`, `glue` = `a1` at `0x312174`): the 7 calls `0x2f8108` run in order `D*0, D*1, D*2, D*3, L*2, L*1, L*0`
+           (start side `S` has no level-3 set on this 45 km trip). `0x2f79dc` runs **once immediately before each**
+           `0x2f8108` (`trans k` before search `k-1`). In `0x2f79dc` disassembly: virtual fill at `0x2f7a84` fills a
+           record at `sp+0x30` (`w[0]` = source label cost `w0`, `-1` if unlabelled; `w[9], w[10]` = target block `key8`
+           `(fl, sid)`; `w[11]` = target link `u16 k | 0x8000`). Safe hook points (not delay slots): `0x2f7a8c` (after fill,
+           record readable, `s3` = index), `0x2f7aa8` (`w0 != -1` pass), `0x2f7ac4` (`0x20b04c` parent main block in level-1
+           search pass), `0x2f7adc` (`0x2a2748` slot lookup non-null, seed written via `0x34d5a8`).
+         - `L*2` (search 4) gets **identical initial seeds** (`trans 5` from `D*3`, 27 seeds with identical `k` and
+           `w0` within ~3–8 % on `cbench19`). `L*1` is seeded from `L*2` labels (`trans 6`): card gets **8** L1 seeds
+           (`w0` 1,713..11,827), `cbench19` gets **27** L1 seeds (`w0` 888..12,239) at different places (north near
+           `(-0.3866, 39.4976)`, `(-0.4329, 39.5175)` etc.). Then `L*0` (start detail around Buñol) is seeded from `L*1`
+           labels (`trans 7`): card 26 seeds (`w0` ~1,754–3,673), `cbench19` 34 seeds with **min `w0` 2,655** — `L*1` never
+           labels Buñol's straight A-3 L1 entry cheaply. An independent directed L1 Dijkstra over `S,1` block instances
+           finds a straight A-3 path of ~1,300–1,800 s in both maps, so the straight A-3 L1 links exist and connect.
+         - Glue level-1 block set (`('S', 1)` and `('D', 1)` identical): on card 13 main blocks, on `cbench19` **the exact
+           same 12 physical blocks (moved to new pages by `relink` and found by the radio under their new keys — `relink`
+           key remapping works) minus `nav28636.dat:16384`** (`hdr` `(-9284719, 470484015)`, at `(-0.778, 39.436)` — the
+           card's Buñol A-3 entry block with 1 owner L1 link `k=1` of 726 m `f0=0x433` and 8 L1 externals). Chunk 20 wrote
+           `nav28636:16384` with **`s5 = []` and `s4 = []`** (keeping `s2` and `s3` from card) because `l1per[m]` was empty
+           (L1 chains along that corridor got `L['main']` of neighbouring main blocks `2326528` / `nav28437:16384` via
+           `sub` of their first member's detail block `blk` under `Owner` Voronoi areas, so `nodes_here` was empty and
+           `plan1`/`copy1`/`nonown1` put no instances in `16384` either). Its child detail block `32768` got only 3 tiny
+           `0x75` `kind 0` links (7–69 m) with empty `list 2`. On card, 108 of 2,050 L1 main blocks also have `kind0 == 0`
+           (some `ns5 == 0`), so `ns5 == 0` alone is not a card invariant — the problem is losing this link vs card.
+         - Also seen: `connect_l1` drops **island L1 networks** that cannot reach `'OUT'` (nodes near outer blocks)
+           within `maxlen = 3 km` bridges: chunk 16 dropped **3,197** L1 links `'not joined'` with `main blocks too big: {}`,
+           leaving island main blocks (`nav29489` in Ibiza/Formentera) with `kind0 == 0` (`nav29489:557056` went from 292
+           card L1 links / 216 nodes to `s5=[]`, `s4=[]`). Across `cbench19` 8 main blocks dropped from card `kind0 > 0` to
+           `kind0 == 0` (5 with `ns5 == 0`). Islands do not affect the 56 mainland bench trips but matter for full Iberia.
 
    - **Level-1 links of class 5/6 (`f0` `0x75`/`0x76`)**: card level-1 owners have ONLY classes 0–3 (0 of class 5/6 in card
      histograms; only `0x0/0x10/0x11/0x20/0x22/0x33/0xa2` low bytes). Our level 1 has class-5 streets (`0x75` — 152 owner
