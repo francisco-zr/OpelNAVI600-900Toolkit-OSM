@@ -391,3 +391,139 @@ Additional verified offsets (2027-01-02, transition lists and level-1→level-2 
   (their local owners are not level-2 members) and still seed level 2 via `list 2` of border externals. L1 node positions:
   `fringe.node_pos(M, i)` is exact for `s4` index `i` and `r[4]` is its link arm list (`x & 0x3ff` = 1-based `s5` link); card L1
   `list 3` leaves out junction areas so a link's `s4` node can be 500–700 m from its first/last detail member.
+
+### Measured card invariants from later audits (context for Buñol / Ronda / L1-L2 work, `cbench21` = `3c9da6a`)
+
+- **Level-2 `list 3` member chain continuity in `P2` blocks**: on card, all **8,922/8,922 (100 %)** consecutive member
+  pairs in `list 3` of L2 `kind 0` owners (2,381 owners with >=2 valid members) have their L1 link endpoints within
+  **<50 m** of each other (no owner has a jump >50 m). On `cbench21` the same owners have **678/14,338 pairs >50 m**,
+  and **237/2,587 owners (9.16 %) have a jump >150 m**, 149 (>500 m), 67 (>2 km, up to 21.9 km). Example: L2 link
+  `1081344:137` (A-7 near San Pedro) lists its 14 km stretch twice with a ~14 km jump back in between. (Later
+  `TRIP_DUMP` showed this `list 3` jump on `137` is a real format violation but **not** what causes Ronda's detour:
+  card's L2 chain is `277 rev=0 -> 276 rev=1 -> 137 rev=1 -> 142...` and `cbench21` runs that exact same L2 sequence
+  with `k=145` prepended and paying `145`'s whole `f2`; see the `l2chainbi`/`TRIP_DUMP` section below.) Tested fixes
+  that did **not** work: `onec` (`seq_of` single course — worsened Xativa, see above) and sorting existing `list 3`
+  `(t, ci)` entries by projection onto the L2 `list 5` polyline (tree A/B showed no improvement on Ronda), `chainbi`
+  and `l2ends` (both documented below).
+- **Level-1 node arm completeness by physical link (`list 4` root)** and `s5` <-> `s4` membership:
+  - Hard membership invariant holds 100 % on both card and `cbench21`: every `kind 0` and `kind 4` L1 link in a main block
+    is referenced by **exactly 2** `s4` node link lists, and every `kind 5` external by **exactly 1**.
+  - Completeness of node arms (for each `s4` node in L1 main blocks: physical L1 roots that have a `kind 0` owner
+    endpoint within 12 m of the node vs physical roots present in that node's `lk`): **card 426,013/432,352 (98.53 %)**
+    overall and **118,911/120,068 (99.04 %)** at nodes holding copy arms; **`cbench21` 624,377/702,509 (88.88 %)** overall
+    and **191,808/228,163 (84.07 %)** at copy nodes (12,601 copy nodes missing >=1 expected arm vs 572 on card).
+    Also `cbench21` main blocks have ~45 % more L1 `s4` nodes than card in the same areas (finer L1 network).
+
+### Update on the L2 `list 3` / `list 2` root cause (`cbench21`, after `14b125e`)
+
+- `l1cfix` (L1 copy-node arm completion: simulating external placement, demoting copies whose nodes would miss an
+  arm, and adding `kc_nodes` to `nodes_here`) was tested isolated in chunk groups `20-22`, `103` and `16`: groups `L`
+  and `I` had **0 trip changes** (5/5 and 5/5 identical to `head`) despite leaving out 41/75 copies; group `V` failed
+  with `ValueError: node out of block range` in `node_xy` because `kc_nodes` can lie outside the block's coordinate
+  range. **Rejected, not applied to the repo** (logs kept in `$WORK/iso_kept_logs/l1cfix_ab_*`).
+- Exact mechanism of the broken L2 `list 3` in `1081344:137` (and of the Ronda 1.57x detour):
+  - Card L2 `1081344:137` (`a`=(-5.1375,36.4363), `b`=(-5.005,36.4997), `f2` 5,997) has `list 3` = `[0x0064, 0x0065]`
+    (`fl=0`, 2 L1 links `k1=100,101` in `nav24323.dat:491520`, gaps 0 m, covering node `a` to node `b`). Those two L1
+    links are **dual L1 links**: each one's own `list 3` holds both carriageways (`0x2000` + `0x4000`), and their
+    `f2` sum (`475 + 5,522 = 5,997`) is the L2's `f2`. Card L1 `f2` rule verified **149,346/149,346 (100 %)**: sum of
+    detail member `f2` with `t & 0x4000 == 0` (see `sd_map_format.md`).
+  - In `cbench21` L2 `137` (`f2` 5,986, chain gaps internally 0–1 m for `fw`) `list 3` has 6 entries: the 4 `fw` links
+    (`0x2000`, one simple-carriageway L1 `k1=40` plus small links `118,19,41` — continuous, 13.6 km from
+    (-5.1325,36.4367) to (-5.0017,36.5007)) followed by 2 `bwR` links (`0x4000`, `k1=104` and `k1=17`) which **start
+    again in the south at (-5.1325,36.4367)** — a **13,640 m backward jump** in the middle of `list 3` — and repeat the
+    14 km again. Because the two carriageways in OSM are separate ways giving **disjoint L1 `j` sets**, `lcs(fw, bwR)`
+    is **empty**, so `seq_of` concatenates `[all fw with 0x2000] + [all bwR with 0x4000]` **in series**. The whole L2
+    block `1081344` `list 3` grew from 936 bytes on card to 2,332 bytes (`gen.log` of chunk 103).
+  - Also L1 `list 2` <-> L2 `list 3` is an exact bijection on card (13,966/13,966 with `list 2` in that exact L2
+    instance's `list 3`; 0 of 135,380 without `list 2` in any L2 `list 3`), but `level2.build` + `l1_list2_from_l2`
+    leaves **stale `list 2`** on L1 `kind 0` owners that are no longer listed (kept links keep `inf['l2']` at
+    `gen_region.py:2074`, and `l1_list2_from_l2` only writes listed members, never clears orphans; `cbench21` already
+    has 42 `kind 0` with `list 2` pointing to an L2 `k` not listing them and 52 listed with no `list 2` in the `P2`
+    audit). This also explains why `onec` (`fw` only) hurt Xativa: it dropped `bw`-only `j` from `list 3` while their
+    `list 2` stayed pointing to that L2.
+  - **A/B in progress (`l2chainbi`, isolated outside repo, pre-trees from `cbench19`)**: `bi` (drop orphan `list 2` on
+    regenerated `kind 0` L1 links whose L2 owner/copy in `P2` has them as child yet does not list them, before
+    `target_flags` so `list 4` `0x800/0x1000` flags follow) and `chainbi` (`bi` + in `seq_of` pick one continuous
+    carriageway per LCS gap — min `(internal gaps >50 m, sum gaps)`, tie-break larger `l1f2` sum — with `fl=0`, so
+    `list 3` and `counted`/`f2` agree), on groups `V` (chunks 20–22: Xativa, Buñol), `L` (chunk 103: Ronda) and `I`
+    (chunk 16: Ibiza).
+
+### Result of `l2chainbi` A/B and the L1 carriageway-flag finding (`cw`)
+
+- `l2chainbi` A/B (chunks from `cbench19` pre-trees, converter OK in all chunks):
+  - `bi` (dropping stale `list 2` on orphan kind-0 L1 links): **0 trip changes** in all 26 trips tested (`V` 16/16,
+    `L` 5/5, `I` 5/5 identical to `head`), though it dropped 43/2/2 orphan `list 2` values. Neutral alone.
+  - `chainbi` (`bi` + `seq_of` choosing a single carriageway per LCS gap with `fl=0`): **reproduced the exact
+    `onec` regression** on `Xativa-est > Valencia-Nord` (`3,478 -> 3,932 s`, 72.7 -> 86.5 km, `1.01x -> 1.14x`) and
+    did **not** improve Ronda (`8,743 -> 8,758 s`). **Rejected, not applied to the repo.**
+- Corrected Ronda (`Ronda-est > Algeciras-est`) mechanism from `TRIP_DUMP` element-by-element comparison (card
+  `5,572 s` / `48,506` `elem_length` units vs `cbench21` `8,743 s` / `69,693` units):
+  - L2 segment in `cbench21` is `[k=145 rev=0] + card's exact L2 segment` (`277 rev=0 -> 276 rev=1 -> 137 rev=1 ->
+    142 -> 115 -> 111 -> 112 -> 110...` — card also does that `277 -> 276` zig-zag). So `list 3` of `137` was NOT
+    why Ronda detoured (cleaning it left Ronda unchanged three times).
+  - `cbench21` leaves Ronda in L0 **northwards** to (-5.1483,36.7546), drives **43 L1 links** (`3,192 s` on L1 vs
+    card's 11 L1 links / `2,148 s`), reaches San Pedro at (-5.0016,36.501) (`k1=43` in `nav24323.dat:1343488` whose
+    `list 2` is `0x8091` -> L2 `k=145` with `rv` `0x8000`), then climbs to L2 through a seed on **`k=145`** (the 42 km
+    A-369 L2 link from Ronda) and **pays all 42 km / `f2` 17,739 of `k=145`** between the first two L2 elements
+    (`dl` drops `49,192 -> 31,407` over a 300 m ground move), continuing on `277 -> 276 -> ...` like the card.
+  - Around San Pedro, `list 3` of L2 `277` in `cbench21` has a single member `k1=14` that heads south ending ~185 m
+    short of L2 node `b` (-4.9989,36.4985); L1 links that do go east to that node (`k1=16,20,21,22`) have no `list 2`
+    (no L2 parent). Root cause seen in `L2_DEBUG`: `guide_of` built L2 `277`'s guide from L1 `k1=35`'s **detail
+    `list 3`**, which in `pre_103` only covered ~70 m of that L1's 190 m (end points of L1 at (-4.9988,36.4985) and
+    (-5.001,36.5006), detail members ending at (-5.0005,36.5001)). `plan()` passes `sp=ep=None` to `course_whole`,
+    so `course` used `g[0]`/`g[-1]` instead of the L2 link's own `s4` nodes (`t['nodes']`) for its end points.
+  - Card L2 `list 3` chain endpoints rule: **5,044/5,044 (100 %)** L2 `kind 0` owners have their `list 3` chain
+    starting and ending within **<50 m** of the L2's `s4` nodes (`cbench21`: 525/4,975 >50 m, 106 >500 m).
+- **L1 `list 3` carriageway flags law** (documented in `sd_map_format.md`): on card, over **238,271** L1 links
+  (kinds 0, 4 and 5), **0** have `0x2000` without `0x4000` or `0x4000` without `0x2000` in `list 3` (every L1 `list 3`
+  lists both carriageways or neither; L1 `f2` = sum of `f2` of members with `0x4000` clear, **149,346/149,346** on
+  `kind 0`). `gen_region.py` (owner loop ~line 2058 and instance loop ~line 2412) sets `fl = 0x2000` or `0x4000` from
+  detail one-way direction `ow = f1 & 0x30` even on non-dual L1 links, while `l1f2` only excludes `0x4000` for
+  `L1['flags']` — producing **40,942 `kind 0` L1 with `0x2000` alone** and **34,137 with `0x4000` alone** in `cbench21`
+  (34,128 of the latter have `0x4000`-excluded detail sum = 0 while `f2 > 0`), plus 18,438 on `kind 4` and 6,119 on
+  `kind 5`. On card, detail `list 2` `0x6000` bits equal the L1 `list 3` entry's `0x6000` bits **1,294,227/1,294,227**.
+  - **A/B in progress (`cwrule`, isolated outside repo)**: pass over `list 3` of L1 links in `newblocks[m]` clearing
+    `t & ~0x6000` on any `list 3` with `has_0x2000 != has_0x4000` (same length, same members/`ci`/`rv`/`f2`), placed
+    immediately **before** the `memof` detail `list 2` pass so detail `list 2` picks up `t & 0xe000` cleanly. Groups:
+    `V` (20–22), `L` (103, Ronda), `I` (16, Ibiza) compared to `l2chainbi` `head` runs on the same pre-trees, plus
+    fresh `head` vs `cw` on chunk `12` (Girona/Vic) and chunks `53,54` (Tolosa/Donostia).
+
+### Result of `cwrule` A/B and transition-seed trace on Ronda (later audit)
+
+- `cwrule` (`cw`: clearing lone `0x2000`/`0x4000` flags in L1 `list 3` before `memof` so detail `list 2` also loses them):
+  cleared 3,274–7,183 L1 `list 3` lists per chunk, converter OK on every chunk, and produced **52/52 trips identical**
+  to `head` in seconds and km (`V` 16/16, `L` 5/5, `I` 5/5, `N12` chunk 12 7/7, `N53` chunks 53+54 13/13 — including
+  Ronda 8,743 s and Tolosa 2,076 s). **Rejected, not applied to the repo**: the radio's routing on these trips does
+  not react to lone carriageway bits in L1 `list 3` (even though card's `list 3` never has them).
+- Ronda transition trace (`UC_HOOK_CODE` only at `0x2f79dc` entry and `0x2f7a8c`, reading `w0`, `key8` dest block and
+  `k|flags` from `sp+0x30` — 7 transition calls `t=1..7`, same count on card and `cbench21`):
+  - `t=5` (`L*2` seeds to L2 externals `kind 5` `k=305,307..321` in `nav00001.dat:1081344`): **14 seeds with the same
+    `k` set on both maps** (`w0` only ~1–3 % higher in `cbench21`).
+  - `t=6` (seeds into level-1 main blocks, at `kind 5` L1 externals): on **card** the seed into
+    `nav24323.dat:1343488` lands on **`k1=82` (`w0=2,737`)**, which is the **L1 external whose `list 2` is `0x115` → L2
+    `k=277`** (its owner is `k1=35` of `nav24532.dat:16384`, the L1 of L2 `277`). On **`cbench21` there is NO link at
+    all in `1343488` (`kind` 0, 4 or 5) with `list 2` to `k=277` or `276`**, and `t=6` seeds that block at **`k1=193`**
+    (`w0=5,003`), an L1 external whose `list 2` is `0x8091` → **L2 `k=145`** (the 42 km A-369 L2 link).
+  - So Ronda climbs L1→L2 onto the 42 km A-369 L2 link `k=145` (paying its whole `f2` again) instead of onto the short
+    L2 `k=277`, because in `1343488` no L1 instance carrying `list 2` to `k=277` exists — upstream of `list 3` of L2
+    `277`/`276` being planned on a truncated `guide_of` course that missed the L2 `s4` nodes (`277`/`276` chains end
+    ~185 m / ~300 m from their L2 nodes). A/B `l2ends` (use the L2's own `s4` node position `sp`/`ep` in
+    `level2.plan` only when the old guide's end `g[0]`/`g[-1]` is >60 m from that node, with fallback to `None`) is
+    being tested on groups V, L, I, N12 and N53.
+
+### Result of `l2ends` A/B (rejected; `level2` course functions left untouched)
+
+- `l2ends` (in `level2.plan`, pass `sp`/`ep` = the L2's own `s4` node positions when `g[0]`/`g[-1]` is >60 m away, with
+  fallback to `None` when no course is found): converter OK in all tested chunks (`20,21,22`, `103`, `16`, `12`,
+  `53,54`), but **worsened routes broadly**:
+  - Ronda 8,743 → **9,189 s** (`1.65x`), Estepona→Marbella 1,676 → 1,878 s, La Línea→Algeciras 1,707 → 1,822 s.
+  - Tolosa→Donostia 2,076 → **4,559 s (`2.77x`)**, Irun→Donostia 1,343 → 1,528 s, Bilbao→Donostia 4,529 → 4,711 s.
+  - Xativa→Valencia 3,478 → **3,855 s** (`1.12x`), Valencia→Castelló 3,618 → 3,986 s, Requena→Valencia 4,042 → 4,366 s,
+    Cuenca→Valencia 10,394 → 10,855 s, Barcelona→Girona 4,349 → 4,790 s.
+  - Ibiza unchanged (5/5). Rejected and not applied to the repo (logs kept in `iso_kept_logs`).
+  - Why it failed: steering `net.path` through the L2 `s4` node forced courses onto long local detours around the
+    interchange (L2 `277` `f2` grew 25 → 116, `276` 21 → 295, `137` `f2` 5,986 → 7,591), inflating L2 costs.
+- Summary of rejected `level2` course/member changes so far (all A/B tested, none applied): `chain40`, `bwfix`,
+  `onec`, `list 3` projection reorder, `chainbi`, `l2ends`. Together with neutral `bi` (stale `list 2` cleanup alone,
+  26/26 identical) and `l1cfix` (L1 copy arm completion) and `cwrule` (lone L1 carriageway bits, 52/52 identical),
+  keep `level2.py` course planning (`plan`/`course`/`seq_of`/`guide_of`) and L1 member sets unchanged.

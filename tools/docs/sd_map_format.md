@@ -308,7 +308,35 @@ Sections identified so far (bit of the section mask):
   - a member can be a copy (kind 4/6) in the child block of a detail link owned by a block of another
     main-road block's area (a road along the area border);
   - field `f2` of a main-road link = sum of its members' lengths, in 2.39 m units (checked: 67, 155, 404,
-    2557 and 691 m on 5 links);
+    2557 and 691 m on 5 links). Exact rule over all **149,346** `kind 0` L1 owners of IBE (`f2` in raw `l[2]` units):
+    `f2` equals the sum of the `f2` of its `list 3` members whose entry flag `t` has **`0x4000` clear**
+    (**149,346/149,346**, 0 exceptions), and `t & 0xfc00` takes only the 12 combinations of direction `0x8000`,
+    copy member `0x400` and carriageway `0x2000`/`0x4000`: `0x0` (397,827), `0x400` (24,800), `0x2000` (37,844),
+    `0x2400` (1,323), `0x4000` (37,781), `0x4400` (1,320), `0x8000` (656,385), `0x8400` (55,241), `0xa000` (39,137),
+    `0xa400` (1,683), `0xc000` (39,200), `0xc400` (1,686).
+  - **Carriageway bits in level-1 `list 3` come in pairs (both carriageways or neither)** — universal rule over
+    all **238,271** L1 links with non-empty `list 3` in IBE main blocks (**149,346** `kind 0` + **38,591** `kind 4` +
+    **50,334** `kind 5`), **0 exceptions**: either `t & 0x6000 == 0` for every entry, or the `list 3` contains
+    **both** `0x2000` and `0x4000` entries (`0` also allowed for shared two-way stretches). Counts
+    `(has_0x2000, has_0x4000, has_0_in_t&0x6000)` on card:
+    - `kind 0`: `(False, False, True)` 132,284; `(True, True, False)` 13,450; `(True, True, True)` 3,612.
+    - `kind 4`: `(False, False, True)` 30,476; `(True, True, False)` 7,172; `(True, True, True)` 943.
+    - `kind 5`: `(False, False, True)` 43,018; `(True, True, False)` 7,316.
+    Never `0x2000` without `0x4000` (`(True, False, ...)` = **0** on card) and never `0x4000` without `0x2000`
+    (`(False, True, ...)` = **0** on card; `cbench21` had **40,942** `kind 0` with `0x2000` alone and **34,137** with
+    `0x4000` alone — over a third of all L1 owners with invalid lone-carriageway flags). Also **L1 `f1 & 0x30`
+    (one-way) is 0** on dual L1 links carrying `0x2000`/`0x4000` (17,058 of 17,062).
+  - **Detail `list 2` carriageway bits match the L1 `list 3` entry** (verified **1,294,227/1,294,227 = 100 %** on
+    IBE for every `(t, ci)` member entry of an L1 `kind 0` owner whose detail link's `list 2` points back to that
+    L1 `k1`, `v & 0x3ff == k1`): `v & 0x6000 == t & 0x6000` on every one.
+  - **Both carriageways live in level-1 `list 3`, never in level-2 `list 3`.** A dual-carriageway L1 link holds
+    carriageway A's detail links with `0x2000` and carriageway B's with `0x4000` (plus `0x8000` on members traversed
+    backwards), and its `f2` counts one carriageway (the `0x4000` members excluded). Level-2 `list 3` then lists
+    that single L1 link once with flags `0`/`0x8000` (or `0x400`/`0x8400` for an L1 copy instance). Example on IBE
+    (`nav00001.dat:1081344` L2 `k=137`, 14 km): `list 3` has just 2 entries `0x0064` and `0x0065` (two L1 links in
+    `nav24323.dat:491520`), each holding both carriageways in its own `list 3` (`0x2000`/`0x4000` flags; the 5,522-unit
+    one has 27 `0x2000` + 25 `0x4000` + reversed `0xa000`/`0xc000` members), `f2(L1_1)+f2(L1_2) = 475 + 5,522 = 5,997`
+    = exact `f2` of the L2 link.
   - between two consecutive main-road links of a route there can be short detail links that belong to
     neither member list. The radio counts them inside the main-road link that precedes them.
 - **List 2 of detail links = level-1 parent, the inverse of list 3.** Checked on the whole card area around
@@ -344,6 +372,11 @@ Sections identified so far (bit of the section mask):
       of kept level-1 instances.
 - **Level 2 (`nav00001.dat`) over level 1: the same structure one level up.** A level-2 link's list 3 names
   level-1 links (`u16 number`, `u16` index into the level-2 block's section 2), in the link's direction.
+  - **Member chains span the level-2 link's own `s4` nodes**: on all **5,044/5,044 (100 %)** L2 `kind 0` owner links
+    with `list 3` in the 30 L2 blocks of `nav00001.dat` that have two `s4` nodes, the chain of `list 3` members
+    (traversed in direction `t & 0x8000`) starts within **<50 m** of one L2 node and ends within **<50 m** of the
+    other, with no consecutive-member endpoint gap >150 m. (`cbench21` had **525/4,975** chains with an endpoint
+    >50 m from both L2 nodes — 403 >150 m, 106 >500 m, 24 >2 km — and 375 with an internal jump >150 m.)
   - **Flags of `list 3` entries `t` at level 2** (Confirmed on all `list 3` entries of level-2 blocks in IBE's
     `nav00001.dat`): `t` high bits (`t & 0xfc00`) are **only** `0x0000`, `0x0400`, `0x8000` or `0x8400` for
     level-2 instances of kind 0/4, and `0x0c00` or `0x8c00` for level-2 instances of kind 5 (`0x8000` =
@@ -368,6 +401,16 @@ Sections identified so far (bit of the section mask):
     - `(v & 0x3ff)` equals `k` on all 16,129 and `v & 0x8000` equals `t & 0x8000` on all 16,129; `list 2` is
       always 2 bytes here. L2 `list 3` (`kind` 0/4/6 links) lists only L1 `kind` 0 and `kind` 4 instances
       (no L1 externals).
+    - **Exact `list 2` <-> `list 3` bijection for level-1 owners** (audited on the 30 L2 blocks in
+      `nav00001.dat` and their 2,050 child L1 main blocks): all **13,966/13,966 (100 %)** `kind 0` L1 links with a
+      2-byte `list 2` are listed in `list 3` of the L2 instance whose `k` (`v & 0x3ff`) equals `v & 0x3ff`, and **0**
+      of the 135,380 `kind 0` L1 links without `list 2` appear in any L2 `list 3` (`kind` 0/4/6). Accordingly
+      `v & 0xfc00` for `kind 0` L1 links is only `0x0` (5,893), `0x8000` (7,004), `0x400` (457), `0x8400` (612) —
+      the exact counts of `(0,0,0x0)`, `(0,0,0x8000)`, `(4,0,0x400)` and `(4,0,0x8400)` in L2 `list 3`. Level-1
+      copies (`kind 4`) with `list 2` number 2,163 (1,069 with `0x400` from L2 owners and 1,094 from L2 copies),
+      giving `13,966 + 2,163 = 16,129` level-1 instances carrying `list 2`, matching the 16,129 `list 3` entries.
+      So dropping a level-1 owner from an L2's `list 3` without clearing its `list 2` (or leaving `list 2` pointing
+      at an L2 that no longer lists it) breaks a 100 % card invariant.
   - **Copies list their own part.** Like level-1 instances, a level-2 copy (kind 4) lists the level-1 links
     of the children of its own level-2 block. A level-2 link along the border of two level-2 blocks' areas
     has part of its members in the owner and the rest in the copy. A generator must rebuild every instance
@@ -712,8 +755,10 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
   blocks `check_groups.py` reads; generated blocks had copies with plain arms (kept card copies numbered among
   the own links).
 - **A level-2 link's length** (f2) is the sum of the f2 of the members of all its instances (owner and copies,
-  each listing the level-1 links in its own level-2 block's area), leaving out members on the second carriageway
-  (`0x4000`) and level-1 copy or external instances (`0x400`): the copy of a level-1 link has the owner's length and
+  each listing the level-1 links in its own level-2 block's area), leaving out level-1 copy instances (`0x400`)
+  (and second-carriageway members `0x4000` in the older formula below — note `0x4000` occurs **0** times in card
+  L2 `list 3`, so excluding `0x400` and `0x4000` is identical to excluding `0x400` alone on the card; L1 carriageway
+  bits belong in L1 `list 3`, not L2 `list 3`): the copy of a level-1 link has the owner's length and
   another instance lists the owner. 5,538 of 5,541 level-2 links on the card (the other 3 sum 3 to 20 times their f2; not examined).
   An owner can list only level-1 copies, its copy the owners (a level-2 link east of Lleida).
 - **Level-1 members are not service roads:** 3 of 243,460 detail links with list 2 have `f1` bit 10.
