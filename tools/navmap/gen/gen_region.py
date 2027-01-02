@@ -1775,10 +1775,14 @@ def main():
                 if not cand: cand = [(metres(p_, pos[n]), n) for n in dict.fromkeys(l1links[j][e] for j in js for e in ('a', 'b'))]
                 return (min(cand)[1] if cand and min(cand)[0] < 300 else None), p_
             plan1 = {}; inst1 = collections.defaultdict(list); copy1 = collections.defaultdict(set); ext1_node = {}
+            bridge_copies = set()
+            l1len = [sum(links[i]['len'] for i, _ in L1['members']) for L1 in l1links]
             held1 = collections.defaultdict(set)
             for j, L1 in enumerate(l1links): held1[j].add(L1['main'])
+            def can_accept1(j, m):
+                return all(c == m or (neighbour_index(card.model(*m), c) is not None and neighbour_index(card.model(*c), m) is not None) for c in held1[j])
             def accept1(j, m):
-                if all(c == m or (neighbour_index(card.model(*m), c) is not None and neighbour_index(card.model(*c), m) is not None) for c in held1[j]):
+                if can_accept1(j, m):
                     held1[j].add(m); return True
                 return False
             def fits1(m, j):
@@ -1817,6 +1821,83 @@ def main():
                     if l1links[j]['a'] not in nodes_m or l1links[j]['b'] not in nodes_m: continue
                     if neighbour_index(M0, l1links[j]['main']) is None or not fits1(m, j) or not accept1(j, m): continue
                     copy1[m].add(j); stats['level-1 links with both ends here stored as copies'] += 1
+                # Level-1 connectivity inside m by node (the card keeps ~99 % of a main block's level-1 links in one
+                # component of its node records). A chain owned in a neighbour main block can otherwise appear here
+                # only as copies of a tiny piece plus one-node externals at its ends: a small island detached from m's
+                # level-1 nodes, which a level-1 search loaded only with m (D1 around the destination) cannot reach
+                # even when its instances carry list 2. Add short bridge copies (<= 800 m, <= 8 links of level-1 links)
+                # joining small components to the largest component. Owners, l1num, l1par and level-2 courses do not
+                # change, and level 2's inst1_ext excludes bridge copies (bridge_copies below).
+                uf_par = {}
+                def uf_find(x):
+                    while uf_par.setdefault(x, x) != x:
+                        uf_par[x] = uf_par[uf_par[x]]; x = uf_par[x]
+                    return x
+                def uf_union(a, b):
+                    ra, rb = uf_find(a), uf_find(b)
+                    if ra != rb: uf_par[rb] = ra
+                elig_cache = {}
+                def rebuild_uf():
+                    uf_par.clear(); elig_cache.clear()
+                    for j in list(ownset) + sorted(copy1[m]):
+                        a_, b_ = l1links[j]['a'], l1links[j]['b']
+                        uf_find(a_); uf_find(b_)
+                        if a_ != b_: uf_union(a_, b_)
+                rebuild_uf()
+                def bridge_elig(j):
+                    if j not in elig_cache:
+                        L = l1links[j]
+                        elig_cache[j] = (j not in ownset and j not in copy1[m] and (m, j) not in kx_inst and not L.get('kept')
+                                         and neighbour_index(M0, L['main']) is not None and fits1(m, j) and can_accept1(j, m))
+                    return elig_cache[j]
+                tried_small = set(); n_bridge_links = 0; had_bridge_m = False
+                while n_bridge_links < 40:
+                    comps = collections.defaultdict(list)
+                    for n in list(uf_par): comps[uf_find(n)].append(n)
+                    if len(comps) <= 1: break
+                    main_root = max(comps, key=lambda r: (len(comps[r]), tuple(sorted((pos[n] for n in comps[r]))[0])))
+                    main_nodes = set(comps[main_root])
+                    others = sorted([r for r in comps if r != main_root],
+                                    key=lambda r: (len(comps[r]), min((pos[n][0], pos[n][1]) for n in comps[r])))
+                    added_any = False
+                    for r in others:
+                        key_r = min((pos[n][0], pos[n][1]) for n in comps[r])
+                        if key_r in tried_small: continue
+                        tried_small.add(key_r)
+                        dist = {}; prev = {}; pq = []; cnt_q = 0
+                        for n in sorted(comps[r], key=lambda n: (pos[n][0], pos[n][1])):
+                            dist[n] = 0.0; heapq.heappush(pq, (0.0, cnt_q, n)); cnt_q += 1
+                        hit = None
+                        while pq:
+                            d, _, u = heapq.heappop(pq)
+                            if d > dist.get(u, 1e18) or d > 800.0: continue
+                            if u in main_nodes and u not in comps[r]:
+                                hit = u; break
+                            for j, e in sorted(l1_by_node[u]):
+                                if not bridge_elig(j): continue
+                                v = l1links[j]['b'] if u == l1links[j]['a'] else l1links[j]['a']
+                                w = max(1.0, l1len[j]); nd = d + w
+                                if nd > 800.0 or nd >= dist.get(v, 1e18): continue
+                                dist[v] = nd; prev[v] = (u, j)
+                                heapq.heappush(pq, (nd, cnt_q, v)); cnt_q += 1
+                        if hit is None: continue
+                        path_js = []; cur = hit
+                        while cur not in comps[r]:
+                            u, j = prev[cur]; path_js.append(j); cur = u
+                        path_js = list(dict.fromkeys(path_js[::-1]))
+                        if not path_js or len(path_js) > 8: continue
+                        saved_held = {j: set(held1[j]) for j in path_js}
+                        if not all(accept1(j, m) for j in path_js):
+                            for j, s_ in saved_held.items(): held1[j] = s_
+                            continue
+                        for j in path_js:
+                            copy1[m].add(j); bridge_copies.add((m, j))
+                        n_bridge_links += len(path_js)
+                        stats['level-1 bridge copies to join components inside main block'] += len(path_js)
+                        if not had_bridge_m:
+                            stats['main blocks with level-1 bridge copies'] += 1; had_bridge_m = True
+                        rebuild_uf(); added_any = True; break
+                    if not added_any: break
                 for j in sorted(copy1[m]):
                     ext.append((j, neighbour_index(M0, l1links[j]['main']))); extidx[j] = len(js) + len(ext); inst1[j].append((m, extidx[j]))
                 stats['level-1 copies'] += len(copy1[m])
@@ -1846,7 +1927,7 @@ def main():
                 return max(1, min(0xffff, sum(mem_f2(i) for qi, (i, rev) in enumerate(L1['s3mem'])
                                               if not (L1.get('flags') and L1['s3flags'][qi] & 0x6000 == 0x4000))))
             l2stats = collections.Counter()
-            inst1_ext = {j: [(m, k) for m, k in v if j not in copy1[m]] for j, v in inst1.items()}   # level 2 lists externals
+            inst1_ext = {j: [(m, k) for m, k in v if (j not in copy1[m] or (m, j) in bridge_copies)] for j, v in inst1.items()}   # level 2 lists externals
             # Level-2 courses over kept level-1 instances (copies/externals of outer level-1 links, ki_mem): the
             # level-2 link lists the instance, as the card does (the A-3 east of Requena: owner 524288:308 lists
             # 0x4f8, copy 248 of main block 81920, of a link owned by an outer main block). These courses found no

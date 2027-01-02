@@ -81,30 +81,60 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
      = 37, `>=2×` = 29, Buñol 1.29×, but also Tolosa 2.85× and `>=1km <0.5x` = 25), and `cbench17` (no guide splitting at
      all; `f2` `<0.5×` = 27, `>=1km <0.5x` = 3). Only `cbench11` (`split_guide_gaps(100)`, soft hub, track ban) with `s3mem`
      passed 56/56. Keep `cbench11`'s `level2.py` until the cascade below is fixed structurally.
-   - **Exact mechanism of that 4-trip failure** (traced on `cb17` vs `cb11`, verified with exact label reader and heap
-     item pops; `list 2`/`list 3` binary consistency itself is fine):
-     - All 7 `0x2f8108` stages are called and pass prologue checks. Stages 1 (`D0` detail near destination) and 2 (`D1`
-       level 1 near destination, one main block `nav29000.dat:2506752`) run in both; stage 1 pops identical 533 items in
-       identical 2 detail blocks; stage 2 pops ~3,095 (`cb11`) vs ~2,989 (`cb17`) level-1 links in `2506752`.
-     - Stage 2 climbs from level 1 to level 2 through `list 2` (level-2 parent) of level-1 links it pops. In `cb11` it
-       popped 6 `list 2` links (`k=439, 440, 441` with `list 2 = 0xbc` = L2 link 188, copies `655–657` with `0xbb` = 187);
-       those seed stage 3 (`D*2`, `c80` buckets non-empty) and all later stages run. In `cb17` it popped **0** `list 2`
-       links; stages 3–7 then start with **0 items in `c80`** (`u16(c80+8) = 0` at first `0x2f8504` hit → `beqz` exits)
-       and the final walk context has **0 labels on links `k ≥ 1`** (vs 5,944 in `cb11`), so start link `k=536` of
-       `nav27979:1490944` stays `cost=-1` and state 9 reports `0x22400150`.
-     - Why `list 2` differed on `439, 440, 441`: level-1 `list 2` comes from `level2.build`'s `l1par`, assigned only to
-       level-1 `j` in a rebuilt level-2 link's course `seq` (`to_level1` of walked detail links via `l1of`, where `m` in
-       level-2 block's `kids`). Level-2 link `188` (a ~300 m urban connector) in `cb11` had course `seq` through `j`s of
-       main block `2506752` (`list 3` = 3 members `439, 440, 441` of `2506752` + 1 of `nav28896:4882432`, `f2` 306 m).
-       In `cb17` `course()` took a 631 m detour through parallel members `k1=4, 5` of `nav28896:4882432` (guide `maxdev`
-       600 m + first-try-wins `tries` loop — `'hub'` try accepts any feasible walk without comparing its cost against
-       the `(40, 600)` try) → `list 3` had 0 members in `2506752` → `439/440/441` got no `list 2` (`l1par` skipped them).
-     - **Structural direction to try (untested)**: decouple `list 2`/`list 3` level-1↔level-2 membership from only the
-       exact detail links walked by `course()`. E.g. in `level2.build` include level-1 links along the guide/old `list 3`
-       that the new course's level-1 chain crosses or that lie between its listed level-1 members in the same main block
-       (preserving 1 level-2 parent per level-1 link and list 2 = inverse of list 3), OR score all `course()` `tries`
-       and pick the cheapest/closest-to-guide walk instead of first-feasible `'hub'` try — testing only after checking
-       the 4 Valencia trips on a partial A/B of chunks `19 20 21 22` on the same pre-19 base.
+   - **Exact mechanism of the 4-trip cascade into Valencia-Nord** (traced down to transition arrays and labels on
+     `cb11`/`cb18` (pass), `cb17` (fail), and a minimal 1-chunk reproduction — see below):
+     - All 7 `0x2f8108` stages are called. Stage 1 (`D0` detail near destination: blocks `nav29000:2981888`,
+       `3588096`) pops identical 533 items in all benches. Stage 2 (`D1`, level 1 near destination) loads **exactly
+       one main block: `TM = nav29000.dat:2506752`** (L1 links `k`, cluster `d34=0` of its search context).
+     - Initial seeds of `D1` come from detail→level-1 transitions (`trans 2`): identical 37 distinct seed `k` in `c80`
+       in both passing and failing variants, none with `list 2`.
+     - **Within `TM`, `D1` only reaches links in the `s4`-node connected component of those seeds inside `TM`:**
+       verified `popped - BFS_from_seeds_over_shared_s4_nodes == 0` (0 exceptions over 743 popped in A21 and 727 in B21).
+       Card's `TM` has **1 component of 475/475 L1 links** (mean largest component 98.6 % across chunk-21 main blocks on
+       card vs **92.8 % in ours**, with big islands and many 2–5 link islands inside main blocks).
+     - **How level 1 seeds level 2 (`D1` → `D*2`):** `0x34ce08` (called at `0x2f5b74`) builds 28-byte transition records
+       (`w0` = `ws[0]` starts `-1`; `ws[3]` source linkref, `ws[5]` destination linkref read via `list 2` `0x266e68`) from
+       label slots with **`0x40000` in `u32(s4)`** = **slots set up by external `kind 5` links carrying `list 2`**. A later
+       pass fills `w0` with the source label cost in `D1` (or leaves `-1` if unlabelled in that direction). `0x2f79dc`
+       (right before next `0x2f8108`) seeds the next level's labels only for transitions with `w0 != -1`.
+     - **Ground-truth `trans 3` on card**: **8** records from the **8 `kind 5` externals in `TM` with `list 2`**
+       (`k = 430, 431, 451, 454, 465, 466, 468, 474`), all 8 with finite `w0 = 0x2e0..0x3ff` (736–1023) → seed L2 links
+       `k2 = 154, 157, 142, 155, 179, 177, 178, 185` → `D*2` runs (581+559 popped triples, identical on card and `cb11`).
+     - **Why `cb17` / `nosplit` failed**: card's L2 link `188` (`f2` 621 m) lists one L1 member `OM k1=98` of `4882432`
+       (`ci=75`); card's L2 block `458752` has **0 `list 3` entries with `ci` of `TM` (`ci=77`)**. `cb11`'s `split_guide_gaps`
+       gave `188` a too-short 306 m course listing `TM`-owned links (`439–441`, `list 2 = 188`), and `TM` also had
+       connected owners/copies near `(-0.3866, 39.498)` whose externals got `w0` labels (`A21` 5 valid transitions).
+       With `nosplit` (1-chunk `B21`), `188` got a better 632 m course along its real road owned in `OM` — and `TM` then
+       held an **isolated 5-link `s4` component** `{638, 786, 824, 825, 826}` at nodes `494, 495` (35 m apart, 312 m from
+       `TM`'s main L1 component): copies of a 35 m piece plus 1-node externals to owners in `OM` outside `TM`. Since `D1`
+       loads only `TM` and expands over `TM` `s4` nodes, that island never gets `D1` labels → its `list 2` externals all
+       had `w0 = -1` in `trans 3` (9 candidates, 0 valid) → **0 seeds into level 2 (`call 3` `c80` count 0)** → stages 3–5
+       label nothing → walk start link `cost = -1` → `9→6` (`0x22400150`). A **level-1 connectivity island inside a main
+       block**, not a `list 2`/`list 3` format inconsistency (`list 2`↔`list 3` cross-inverse holds 100 %).
+     - **1-chunk reproduction harness (~2.5 min per variant instead of 40 min)**: exact `pre21` tree from `cbench11`
+       `out/` writers before chunk 21 + card for the rest; run `gen_region.py` for chunk 21 only (mains from plan chunk 21
+       mapped through `moves[:6]`; preload variant `level2` via `sys.modules['level2']` before `runpy.run_path`); copy
+       `out/021` `.dat` into a copy of `pre21` with `moves` appended; `conv_gen.py` + `bench.py trips` on 15 corridor trips.
+       Results: `A21` (`HEAD` level2) 15/15 converter 310/310 (`Requena` 1.14×); `B21` (`level2` `nosplit` in chunk 21)
+       **fails the exact same 4 trips** (11/15, all 4 `(9,6)`), with identical `D1` 37 initial seeds to `A21`.
+     - **Fix — level-1 bridge copies in `gen_region.py` `plan1` (verified on partial benches and Tortosa)**: per main
+       block `m`, build `m`'s L1 node graph over owners `js` and `copy1[m]` copies; if multiple components, add kind-4
+       copies of level-1 links on shortest L1 paths (Dijkstra ≤ 800 m, ≤ 8 links, `fits1`, owner main block in `s3`
+       neighbours, `accept1` mutual neighbour invariant kept) joining small components to the largest component
+       (≤ 40 bridge links/block). **Owners (`js`), `l1num`, `l1par`, level-2 courses, `f2` and `list 3` unchanged**
+       (`inst1_ext` excludes bridge copies via `bridge_copies` set so `level2.build`'s external `list 3` is unchanged).
+       Partial results (15 corridor trips, converter 310/310 each):
+       - `HEAD` level2 + bridge: **15/15, every trip second-identical to `A21`** (zero change when not needed).
+       - `nosplit` level2 + bridge: **15/15 — the 4 Valencia-Nord trips pass now** (`Xativa` 1.06×, `Cuenca` 1.09×,
+         `Requena-aj` 1.23×, `Madrid` 1.06×), converter 310/310.
+       - `chain40` level2 (member-boundary cut >40 m like `cb16`) + bridge: **15/15** (`Sagunt` 1.06×→1.00×, `Lliria`
+         1.01×→0.96×, Buñol 1.41×→1.37× in chunk 21 alone; the 4 Valencia trips pass).
+       - Tortosa `rnw_v22` (bridge only): 1849/1849 converter, `level-1 parents` 121,276 agree / 52 carriageway bits (as
+         `rnw_v21`), unknown neighbour index 128 and unnamed copies 106 unchanged, routes **21/21, 18 same + 1 exact tie,
+         −3..+55 s (second-identical to `rnw_v21`)**; unit tests 48/48.
+       - Full 18-chunk bench from card with bridge only + `HEAD` level2 (`cbench19`) running against control `cbench18`
+         (exact `HEAD` without bridge): result pending (`cbench19_trips.log`).
+
    - **Level-1 links of class 5/6 (`f0` `0x75`/`0x76`)**: card level-1 owners have ONLY classes 0–3 (0 of class 5/6 in card
      histograms; only `0x0/0x10/0x11/0x20/0x22/0x33/0xa2` low bytes). Our level 1 has class-5 streets (`0x75` — 152 owner
      links in 5 Valencia-area files) entering `l1set` via `l2mem` (`L2['force']` of courses over class-5 streets) and
@@ -203,3 +233,28 @@ set in the environment BEFORE Python starts (mixing overrides from one tree with
   `map_score == map_len` matches on all contexts). Route list element (`0x74` B) `+0` u16 = `k | (rev<<15)`, `+4` u32 = 0
   on level-change markers, `+0x24/+0x28` i32 lon/lat (`2^32/360` per degree), `+0x2c` remaining length (`summary`
   `elem_length` = first element's `+0x2c`, in f2 units ×2.389 m = metres; compare against `sum(l[2])` of resolved links).
+
+Additional verified offsets (2027-01-02, transition lists and level-1→level-2 handoff):
+- Transition iterator passed to `0x2f79dc` (`a1` at entry): `u32(s4_iter + 4)` = `arr` array (`u16(arr+8)` count, 28-byte
+  records at `arr + 0x14 + 28*i`), method `vtable[0x28]` = `0x2f734c`; `0x2f79dc` rejects item `i` when `u32(sp+0x30) == -1`
+  (`w0` = `ws[0]`). Record `ws[0..6]` (7 u32s): `ws[0]` = `w0` cost (label cost filled after list creation; `-1` = unusable),
+  `ws[3]` = source linkref (`k = ws[3]&0x3ff`), `ws[5]` = destination linkref from `list 2` (`k_dst = ws[5]&0x3ff`).
+- `0x34ce08` (`0x2f5b74` caller) builds transition arrays from `0x40000` slots; records start with `w0 = -1` (`0x2a278c`).
+  Loop `0x34ce7c`–`0x34d1c8` keeps slots with `u32(s4) & 0x40000` (external with `list 2` setting up slot), reads `list 2`
+  via `0x266e68` (`k2 = u16(ret) & 0x3ff`), writes `ws[3]` and `ws[5]`. A later pass fills `ws[0]` before `0x2f79dc` seeds.
+  Safe non-delay hooks: `0x2f5b74` (save `a0 = arr`), `0x2f5b7c` (after `0x34ce08` returns), `0x2f79dc` entry (`a1` iter).
+- Initial `c80` items of a stage: hook `0x2f8504` first time per stage (track by stage-call count, NOT `c80` pointer — buffer
+  reused): `cnt = u16(c80+8)`, `linkref` at `c80 + 12 + 8*j` (`k = lr&0x3ff`, `d34 = (lr>>10)&0x3f`; `d34 = 0` in stage-2 `D1`).
+- Search-context label lookups (used inside `0x2f8108`, unlike walk-only `0x2a385c`):
+  `0x2a2748(base1, c18, d34, k)` → item ptr `base1 + 32*slot + 0x10`; `0x2a36b4(base2, c18, d34, k)` → label ptr
+  `base2 + 16*slot + 0x20` (`u32` cost at `+0` dir 0 / `+8` dir 1, mask `0x3fffffff`). `slot = u16(c18 + u32(crec) + 2*(k&0x3ff))`
+  with `crec = c18 + 0x18 + 12*d34` (valid iff `k < u16(crec+4)` and `slot < u16(base+8)` — `0x2a26c0`).
+- Converted link record `B + 2*u16(B+0) + 40*(k-1)`: first u16 pairs are packed `(hw_off, cnt)` list descriptors — **`slot 0`
+  (`+0x00/+0x02`) is `list 2`** (`cnt > 0` iff link has `list 2`, value `u16(B + 2*hw_off)`). Converted header and list offsets
+  are half-words (`byte_off = 2*hw_off`). `+0x10/+0x12` point into ARM arrays, NOT canonical node IDs (do not use as node IDs).
+- Level-1 `list 2` in main blocks on card: `kind 0` owners have `list 2` iff owner itself is in L2 `list 3` (`self_in_L2list3`
+  True 4,305/4,305); `kind 4` copies and `kind 5` externals carry `list 2` equal to their `list 4` owner's `list 2`. Many card
+  main blocks (e.g. Valencia `TM` `2506752`, `ci=77` of L2 block `458752`) have **0 `list 3` entries in their L2 parent block**
+  (their local owners are not level-2 members) and still seed level 2 via `list 2` of border externals. L1 node positions:
+  `fringe.node_pos(M, i)` is exact for `s4` index `i` and `r[4]` is its link arm list (`x & 0x3ff` = 1-based `s5` link); card L1
+  `list 3` leaves out junction areas so a link's `s4` node can be 500–700 m from its first/last detail member.
