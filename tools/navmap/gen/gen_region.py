@@ -787,10 +787,15 @@ def main():
         if hw in ('residential', 'living_street', 'pedestrian'): return True
         if hw in ('motorway', 'motorway_link', 'track'): return False
         ms = l['tags'].get('maxspeed', '')
-        if ms.isdigit() and int(ms) <= 50: return True
         if ms.isdigit() and int(ms) >= 70: return False
         mid = l['pts'][len(l['pts']) // 2]; c = (int(mid[0] / 0.001), int(mid[1] / 0.001))
-        return sum((c[0] + dx, c[1] + dy) in res_grid for dx in (-1, 0, 1) for dy in (-1, 0, 1)) >= 3
+        g = sum((c[0] + dx, c[1] + dy) in res_grid for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+        # Card urban share of detail links by maxspeed and g (cells of 0.001 degrees around the middle holding a
+        # residential street), chunks 21 and 103: <= 50 km/h 25 % at g = 0 (2,319 links), 53 % at g = 1, 64-98 % above;
+        # 60 km/h 12-37 % up to g = 4, about 50 % from g = 5; no maxspeed 49 % at g = 2, 56 % at g = 3, 67-98 % above.
+        if ms.isdigit() and int(ms) <= 50: return g >= 1
+        if ms == '60': return g >= 5
+        return g >= 3
     for i, l in enumerate(links):
         l['f0'], l['f1'], l['f2'], l['len'] = link_attrs(l, urban)
     links = merge_links(links, pos, {r['via'] for r in osm['restrictions']}, urban)
@@ -1781,7 +1786,12 @@ def main():
             for j, L1 in enumerate(l1links):
                 ows = {(links[i]['f1'] & 0x30, rev) for i, rev in L1['members']}; f1 = 0
                 if all(o for o, r in ows) and not L1.get('flags'): f1 |= 0x10 if all((o == 0x10) != r for o, r in ows) else 0x20
-                l1f1[j] = f1 | links[L1['members'][0][0]]['f1'] & 0x4f40
+                # Urban bit (f1 bit 6, lower speeds): set only when every listed member (second carriageway left out,
+                # as in l1f2) is urban. Card level 1: 34,337 of 34,353 owners; the first member alone gave 27,192. With
+                # the first member a 20 km A-397 link south of Ronda that starts in San Pedro's built-up area was urban.
+                ms = [i for qi, (i, rev) in enumerate(L1['s3mem']) if not (L1.get('flags') and L1['s3flags'][qi] & 0x6000 == 0x4000)] or [L1['members'][0][0]]
+                urb = 0x40 if all(links[i]['f1'] & 0x40 for i in ms) else 0
+                l1f1[j] = f1 | links[L1['members'][0][0]]['f1'] & 0x4f00 | urb
             l1_by_node = collections.defaultdict(list)
             for j, L in enumerate(l1links): l1_by_node[L['a']].append((j, 0)); l1_by_node[L['b']].append((j, 1))
             # pass 1: external instances of level-1 links in the other main blocks

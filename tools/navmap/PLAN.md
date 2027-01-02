@@ -1,6 +1,6 @@
 # Plan: Iberia map from OSM
 
-State at 2027-01-01, for whoever picks the work up next. Read `README.md` (Status), `../docs/sd_map_format.md`
+State at 2027-01-02, for whoever picks the work up next. Read `README.md` (Status), `../docs/sd_map_format.md`
 and `../docs/procnav_emu_README.md` first.
 
 ## Goal
@@ -31,7 +31,8 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
   45/45 + 11/11 trips, Ronda→Algeciras 9339 s (1.68×) → 8749 s (1.57×), no other trip changed. `cbench15`–`cbench17` and
   `cbench12`–`cbench14` (earlier failed experiments, 4 trips into Valencia-Nord) had their heavy trees removed to save
   disk after recording results in logs and `PLAN.md` (`_gen.log`/`_trips.log` kept). **Latest verified reference:
-  `cbench21`** (`3c9da6a` = `cbench19` `753e68b` + level-3 `f2` sync `b15c8c2` + level-1 `list 2` from level-2 `list 3`
+  `cbench22`** (2027-01-02, urban bits from all members + level-2 course end pieces rehomed, see "Session 2027-01-02"
+  below: 61/61 finish, 18/18 chunks converter-accepted). Previous reference `cbench21` (`3c9da6a` = `cbench19` `753e68b` + level-3 `f2` sync `b15c8c2` + level-1 `list 2` from level-2 `list 3`
   `9f4be8a` + sea-island L1 preservation `3c9da6a`, full 18-chunk build from card in plan order: all 18 chunks
   converter-accepted `{'ok': 275..328}` with 0 errors, **56/56 mainland trips + 5/5 Ibiza trips = 61/61 finish**).
   Vs `cbench19` (the previous reference, `753e68b` bridge copies, 56/56 mainland) 55/56 mainland trips are
@@ -284,7 +285,8 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
      1480 → 1452 s. Ronda stays 8749 s (1.57×) and Buñol 3591 s (1.41×). Tortosa: 1849/1849 converter, 21/21 radio, 18
      same path + 1 exact tie, −3..+55 s; unit tests 48/48.
 
-2. **Buñol → Valencia 1.41× (`cbench18`), Ronda 1.57× (`22806db`/`cbench15`/`cbench18`, was 1.68×), Tolosa 1.26× (`cbench18`), Girona → Vic 1.23× (`cbench18`, was 1.32× in `cbench11` and 1.22× in `cbench10`).**
+2. **Buñol → Valencia 1.37× (`cbench22`; 1.41× in `cbench18`), Tolosa 1.26×, Requena 1.18×, Girona → Vic 1.17× (`cbench22`). Ronda is
+   fixed: 1.06× in `cbench22` (was 1.57×; see "Session 2027-01-02").**
    - Buñol: the level-1 route goes north via Llíria (~50 km longer in level-1 terms) instead of straight along the A-3.
      Tracing level-1 expansions showed link groups expand (via copies), but the search reaches nodes whose copy instance
      in a loaded main block has **fewer arms than the owner's node** (seen node with 4 arms vs 16; level-1 copy nodes are
@@ -527,3 +529,66 @@ Additional verified offsets (2027-01-02, transition lists and level-1→level-2 
   `onec`, `list 3` projection reorder, `chainbi`, `l2ends`. Together with neutral `bi` (stale `list 2` cleanup alone,
   26/26 identical) and `l1cfix` (L1 copy arm completion) and `cwrule` (lone L1 carriageway bits, 52/52 identical),
   keep `level2.py` course planning (`plan`/`course`/`seq_of`/`guide_of`) and L1 member sets unchanged.
+
+## Session 2027-01-02: Ronda fixed (urban bits, level-2 course end pieces), `cbench22`
+
+Followed the line recommended at the end of the previous session (the start-side climb at Ronda). Tools of this
+session (A/B harness over the `cbench19` pre-trees, card audits) are in
+`$OPELNAVI_DATA/work/scratch_backup/tools_2027-01-02` (`run_ab4.py` = A/B harness, `abtab.py` = table of A/B logs,
+`ciuniq.py`, `l2runs.py`, `l1bits.py`, `urbcal.py`, `l2par.py`, `l1mem.py`; the previous agent's `/tmp/opencode`
+harness is copied in `opencode/`).
+
+- **What Ronda → Algeciras really did** (blocks per stage with `loads.py`, links around San Pedro with `l2par.py`):
+  the start-side level-1 stage loads the same three main blocks on card and `cbench21` (`nav24005:1622016`,
+  `nav24323:1343488`, `2244608`). Two separate faults:
+  1. *Speed*: most of the A-397 level-1 links had the urban bit (`f1` 0x40; a 20 km link `k1=94`), card none. Level-1
+     `f1` took the first member's bits; the first member lay in San Pedro's built-up area. 3,192 s on level 1 vs 2,148 s.
+  2. *Phantom 42 km*: the last 74 m of the A-397 before the A-7 junction (L2 node at (-5.001, 36.5006)) fell in detail
+     block `nav24323:966656` (main `4112384`, the Marbella block, moved from `491520`). So `1343488` had no level-1
+     link to that node and no external with list 2 = L2 `277` (the card's `k1=82`, list 2 `0x0115`); its only
+     transition there was the external of the 74 m piece, list 2 = L2 `145` (the whole A-397), and the route paid
+     `145`'s 42 km again after driving it on level 1.
+- **Card rules found** (documented in `sd_map_format.md`, no exception on the whole card):
+  - level-1 `f1` urban bit = all members urban (34,337/34,353 in 601 main blocks; first member: 27,192); level 2 the
+    same over its level-1 members (1,080/1,080); `0x100` likewise. Level-2 `f1` is the card's own (kept) value.
+  - **owners and copies list members of ONE child block**: level 1 121,154 owners + 32,940 copies, level 2 2,585 owners +
+    456 copies; only externals mix. So level-1 links never cross detail-block borders and level-2 links never cross
+    main-block borders. `cbench21`: 1,079 level-1 owners over two detail blocks (six files checked) and 276 level-2
+    owners over two main blocks (143 with a short end piece, like San Pedro).
+- **Applied** (A/B on `cbench19` pre-trees, groups L=103, V=20–22, I=16, N12=12, N53=53–54, 46 trips, then full bench):
+  - `gen_region.py`: level-1 urban bit = all listed members (second carriageway left out, as `l1f2`). Alone: Ronda
+    8,743 → 8,098 s, Girona → Vic 3,896 → 3,695, Ibiza −150..−200 s, nothing slower.
+  - `gen_region.py` `urban()`: detail calibration against card links matched to OSM (chunks 21 + 103, `urbcal.py`):
+    maxspeed ≤ 50 is urban only with a residential cell nearby (g ≥ 1; at g = 0 the card has 25 % urban over 2,319
+    links), maxspeed 60 only at g ≥ 5 (12–37 % below). Small gains (Tarifa 1,789 → 1,685, Alzira 2,096 → 2,054).
+  - `level2.rehome`: a short end piece (≤ 2 km, shorter than its neighbour run, in range) of a level-2 course that lies
+    in another main block moves to the detail block of the adjacent piece (middle pieces were already handled).
+    Ronda 8,072 → 5,884 s (1.06×); `1343488:43` now reaches the L2 node and `1343488` has an external with list 2 =
+    `0x0115` (L2 `277`), as on the card. Only cost in A/B: Valencia → Gandía +67 s (in the full bench +33 s).
+- **`cbench22`** (`bench.py` from card in plan order, 18 chunks, `run_cb22.sh`): converter OK on all 18; **61/61 finish**
+  (45/45 battery, 11/11 all11, 5/5 Ibiza/Palma). Vs `cbench21`: 14 identical, 42 faster, 5 slower by 10–33 s (Estepona,
+  Vitoria, Fraga, Terrassa, Gandía; all 0.84–1.03×). Ronda 1.57 → 1.06×, Zaragoza → Huesca 1.19 → 1.05×, Girona → Vic
+  1.23 → 1.17×, Buñol 1.41 → 1.37×. Mean ratio to the card over 52 trips 1.010 → 0.989; trips > 1.25×: 3 → 2 (Buñol,
+  Tolosa). Tortosa (`rnw_v24`): converter 1849/1849, 21/21, 18 same + 1 tie, −3..+55 s (unchanged). Unit tests 51/51.
+- **Tried and NOT applied**: ending level-1 links at detail-block borders too (`is_l1_node` `li['blk'] != lj['blk']`,
+  plus detail-border cuts in `dual_links`). It meets the card rule (0 multi-child regular owners in chunk 103) but
+  San Antonio → Ibiza had no route (9 → 6) and Girona → Vic +190 s, Albacete +105, Buñol +97, Manises +110. Stage trace
+  of the Ibiza failure (`loads.py`, tree `sep_bench_I_u12d`): on the destination side the detail → level-1 transition
+  step fetched 1 block instead of 3 and the level-1 → level-2 step none (no level-2 seed). **Next step for this rule**:
+  find with the transition trace (0x34ce08 items with `0x40000`, see cheat sheet) which externals with list 2 the extra
+  level-1 nodes at detail borders removed near Ibiza-ayto, before trying again.
+- The working machine changes after this session (owner moves from WSL to native Arch Linux with more RAM): recreate
+  the venv (`unicorn==2.1.4` etc.) and re-check `navpaths.emu_procs()`.
+
+### Gaps that remain (view at 2027-01-02)
+
+1. Detours: Buñol 1.37× (copy nodes at level 1 with fewer arms than the owner's node: card 98.5 % complete, ours 88.9 %),
+   Tolosa 1.26×, Requena 1.18×, Girona → Vic 1.17×, Eibar 1.11×, Alzira 1.10×.
+2. Card structure not yet met: level-1 owners over two detail blocks (see above), level-2 owners over two main blocks in
+   the middle of a course (~190 left), level-2 `list 3` chain jumps > 150 m (9 % of owners; card none), level-2 chains
+   ending > 50 m from their node (10 %), level-2 `f2` outliers, a level-1 network ~45 % denser than the card's.
+3. Coverage: the bench has 18 of 105 chunks and 61 trips; the rest of the peninsula was last run on full builds of v5.
+4. Speed inputs (class, urban bit) come from OSM tags with card-calibrated rules that are right on most links, not all.
+5. Not verified: whether the drawn map and the address search still come from the card's own data (new OSM roads might
+   be routed over but not drawn or searchable); voice guidance; time-dependent bans and TMC.
+6. Use in the car depends on the radio accepting the card (signature / CID check), which this project must not work around.

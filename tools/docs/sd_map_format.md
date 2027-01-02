@@ -829,6 +829,27 @@ lists to give all instances one identity, a "slot" in a per-cluster u16 item arr
   kind 6/7. Order: owners, copies, externals. A level-1 copy has the owner's `f0` (kind bits 4), `f1` and
   `f2`, an `f3` of its own (0x100–0xf00, meaning unknown), two nodes with arms `0x800`/`0x8800`, lists 3 and
   4, often 2, sometimes 0, never 5 (shape). Externals: kind 5, `f3 = 0`, one node, always list 3.
+- **Owners and copies list members of one child block only** (whole card, no exception): at level 1, 121,154
+  owners (kind 0) and 32,940 copies (kind 4) each have a single child index (`ci`) in list 3; at level 2,
+  2,585 owners and 456 copies each list level-1 links of a single main block. Only externals (kind 5) mix
+  children (7,064 of 13,268 at level 1). So a level-1 link lies in one detail block and a level-2 link in one
+  main block: the card's level-2 nodes lie on main-block borders. Generated blocks (`cbench21`) had 1,079
+  level-1 owners over two detail blocks in six files (`gen_region.py` ends level-1 links at main-block borders
+  only) and 276 level-2 owners over two main blocks, 143 of them with a short last piece in another main block.
+  - One such piece decided a whole trip: at San Pedro the last 74 m of the A-397 before the A-7 junction fell in
+    the Marbella main block. The Ronda main block, the one the search loads near the start, then had no level-1
+    link up to the node where the A-7 level-2 link starts (the card's block has an external there whose list 2
+    is that link), so level 2 was entered only through the A-397 link, and the route paid its 42 km twice
+    (Ronda → Algeciras 1.57 times the card). `level2.rehome` now also moves a short end piece of a level-2
+    course to the main block of the rest of the course: 1.06 times the card.
+  - Ending level-1 links at detail-block borders as well (in `is_l1_node` and `level2.dual_links`) met the rule
+    but gave a trip with no route on Ibiza (San Antonio → Ibiza, state 9 → 6) and slower routes around Valencia
+    and Girona; not applied (cause not found yet).
+- **Level-1 and level-2 `f1` flags follow all members.** The urban bit (`f1` bit 6) of a level-1 owner is set
+  only when every member (second carriageway `0x4000` left out) is urban: 34,337 of 34,353 owners in 601 main
+  blocks (the first member alone: 27,192). Level 2 follows its level-1 members the same way (1,080 of 1,080),
+  and so does `0x100` (746 of 750 at level 1, 767 of 767 at level 2). The generator took the first member's
+  flags, and a 20 km A-397 link south of Ronda that starts in San Pedro's built-up area was urban.
 - **Members by kind** (24,000 list-3 entries, no exception): owners and copies list detail owners and copies
   (kinds 0/4/6) only; externals list detail externals (kinds 5/7) only. So the main block of a child holding
   a copy of a member holds the level-1 link as a copy. In the emulator, the last detail search is seeded from

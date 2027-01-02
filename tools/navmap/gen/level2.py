@@ -908,6 +908,19 @@ def rehome(owners, links, sub, ranges, areas, maxlen=2000.0):
                     tb = links[ip[-1]]['blk']
                     if not fits(tb, ir): continue
                     for i in ir: links[i]['blk'] = tb; moved += 1
+                # The same at the course's ends: a level-2 owner lists level-1 links of one main block only (card: 2,585
+                # owners, no exception), so the card's level-2 node lies on the main blocks' border. At San Pedro the
+                # last 74 m of the A-397 before the A-7 junction fell in the Marbella main block: the Ronda block then
+                # had no level-1 link up to the node of the A-7 level-2 link, and the search near Ronda got onto level 2
+                # only on the A-397 link, paying its 42 km again.
+                if len(runs) >= 2:
+                    for (m, ir), (mn, inn), at in ((runs[0][0], runs[0][1]), runs[1], 0), ((runs[-1][0], runs[-1][1]), runs[-2], -1):
+                        lr = sum(links[i]['len'] for i in ir)
+                        if m == mn or lr > maxlen or lr >= sum(links[i]['len'] for i in inn) or any(links[i].get('raw') for i in ir): continue
+                        tb = links[inn[at]]['blk']
+                        if not fits(tb, ir): continue
+                        for i in ir: links[i]['blk'] = tb; moved += 1
+                        break
         if moved == n0: break
     for (b, k), o in owners.items():
         ok = areas.get(b, set())
