@@ -547,6 +547,23 @@ def trim_blocks(links, cap, budget, caps=None):
     return out
 
 
+def road_core_to_seeds(links, by_node, drive, seeds):
+    """Nodes that can be reached from seeds by driving links and can also drive back to seeds, leaving out
+    ferries (`highway=ferry`) as connectors. Sea-separated islands linked to the mainland only by ferries fall
+    outside this set, whereas mainland one-way pockets connected by local streets stay inside it."""
+    def reach(forward):
+        seen = set(seeds); stack = list(seeds)
+        while stack:
+            x = stack.pop()
+            for i, e in by_node.get(x, ()):
+                if links[i]['tags'].get('highway') == 'ferry': continue
+                if not (drive(i, e) if forward else drive(i, 1 - e)): continue
+                y = links[i]['b'] if e == 0 else links[i]['a']
+                if y not in seen: seen.add(y); stack.append(y)
+        return seen
+    return reach(True) & reach(False)
+
+
 def simplify(pts, tol):
     """Douglas-Peucker in metres"""
     if len(pts) < 3: return list(pts)
@@ -1095,6 +1112,12 @@ def main():
             """can link i be driven away from its end e (0 = from a, 1 = from b)?"""
             f1 = links[i]['f1']
             return not f1 & 0x800 and not f1 & (0x20 if e == 0 else 0x10)
+        # Road core to outer nodes over non-ferry roads of any class. Sea-separated islands have no such path to
+        # outer nodes (unlike mainland one-way L1 pockets, which connect by local streets): their own L1 network
+        # must not be dropped just because it cannot reach mainland 'OUT' over water. Dropping Ibiza's L1 (3,197
+        # links) left Ibiza town <-> San Antonio with no route (9 -> 6) while the card routes them in ~1,755 s.
+        is_out_road = (lambda n: n in pos and not hidden(pos[n])) if outer_pos else (lambda n: isinstance(n, tuple))
+        off_road_nodes = set(by_node) - road_core_to_seeds(links, by_node, drive, {n for n in by_node if is_out_road(n)})
         def connect_l1(l1set, forced, maxlen=3000.0, nojoin=frozenset()):
             """Level 1 must be one network in both directions, as on the card: the radio climbs to level 1 near the
             start and must come down near the destination. Islands (and roads one can enter but not leave) come from
@@ -1200,7 +1223,10 @@ def main():
                             if y not in seen: seen.add(y); q.append(y)
                     return seen
                 core = reach(out, 'OUT') & reach(inn, 'OUT'); L1CORE[0] = core
-                drop = {i for i in l1set if links[i]['a'] not in core or links[i]['b'] not in core}
+                island_off = {i for i in l1set if (links[i]['a'] not in core or links[i]['b'] not in core)
+                              and links[i]['a'] in off_road_nodes and links[i]['b'] in off_road_nodes}
+                st['level-1 island links kept (no road to outer nodes)'] = len(island_off)
+                drop = {i for i in l1set if links[i]['a'] not in core or links[i]['b'] not in core} - island_off
                 st['level-1 links dropped (not joined)'] = len(drop); l1set = l1set - drop
                 st['forced level-1 links off the main network'] = sum(1 for i in forced - kx_mem - ki_mem if links[i]['a'] not in core or links[i]['b'] not in core)
             L1JOIN.clear(); L1JOIN.update(st)
@@ -1729,6 +1755,8 @@ def main():
                 keep_l1 = []
                 for L in l1links:
                     if L['a'] in good and L['b'] in good or not opn: keep_l1.append(L); continue
+                    if L['a'] in off_road_nodes and L['b'] in off_road_nodes:
+                        stats['level-1 island links kept in pocket filter (no road to outer nodes)'] += 1; keep_l1.append(L); continue
                     if L.get('kept'): stats['level-1 links in a one-way pocket kept (card link)'] += 1; keep_l1.append(L); continue
                     if any(i in l2mem for i, r in L['members']): stats['level-1 links in a one-way pocket kept (level-2 course)'] += 1; keep_l1.append(L); continue
                     stats['level-1 links in a one-way pocket left out'] += 1

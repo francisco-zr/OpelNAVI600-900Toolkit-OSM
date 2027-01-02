@@ -245,7 +245,22 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
            within `maxlen = 3 km` bridges: chunk 16 dropped **3,197** L1 links `'not joined'` with `main blocks too big: {}`,
            leaving island main blocks (`nav29489` in Ibiza/Formentera) with `kind0 == 0` (`nav29489:557056` went from 292
            card L1 links / 216 nodes to `s5=[]`, `s4=[]`). Across `cbench19` 8 main blocks dropped from card `kind0 > 0` to
-           `kind0 == 0` (5 with `ns5 == 0`). Islands do not affect the 56 mainland bench trips but matter for full Iberia.
+           `kind0 == 0` (5 with `ns5 == 0`). Islands do not affect the 56 mainland bench trips, but Ibiza had a real route
+           failure: **`Ibiza-ayto -> SanAntonio-ayto` failed `no route` (`9 -> 6`) in `cbench19` (and in `head` chunk 16
+           A/B) while on the card it finishes `(9, 9)` in 1,755 s (15.8 km)** (`SanAntonio -> Ibiza` and `Ibiza airport
+           -> San Antonio` also failed in `head`; Palma, in un-regenerated chunk 15, matched card exactly at 1,686 s).
+           **Fix (`road_core_to_seeds`, `off_road_nodes` in `gen_region.py`)**: compute the two-way drivable road core
+           to outer nodes over non-ferry `links` of any class (excluding `highway=ferry`). Links wholly inside
+           `off_road_nodes` (components with no road path, even via local streets, to outer nodes — sea-separated
+           islands) are exempt from `connect_l1`'s `'not joined'` drop and from the L1 one-way-pocket drop. Verified
+           on isolated A/B of chunk 16 from exact `pre_016` (`head` vs `isl`): both converter-accepted `{'ok': 2067}`
+           (0 errors); island trips go **2/5 -> 5/5** (`Ibiza-ayto -> SanAntonio-ayto` 1,662 s 15.8 km (card 1,755 s
+           15.8 km), reverse 2,010 s 16.5 km, `Ibiza-aeropuerto -> SanAntonio-ayto` 1,732 s 22.2 km, `Ibiza-aeropuerto
+           -> Ibiza-ayto` 1,199 s and `Palma` 1,686 s unchanged); all 16 mainland Valencia-group trips **16/16 identical
+           to the second and km** between `head` and `isl` (`Bunol` 2,554 s = 1.00x in this partial chunk-16-only
+           context on `pre_016` seams). Re-verified with the exact repo code committed for this fix (chunk 16 over
+           `pre_016`): converter `{'ok': 2067}`, same 5/5 island times (1,662 / 2,010 / 1,199 / 1,732 / 1,686 s) and the
+           same 16/16 mainland times. Unit tests 51/51 (`tools/tests/test_road_core.py`).
 
    - **Level-1 links of class 5/6 (`f0` `0x75`/`0x76`)**: card level-1 owners have ONLY classes 0–3 (0 of class 5/6 in card
      histograms; only `0x0/0x10/0x11/0x20/0x22/0x33/0xa2` low bytes). Our level 1 has class-5 streets (`0x75` — 152 owner
