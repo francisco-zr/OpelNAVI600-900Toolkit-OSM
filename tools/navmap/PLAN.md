@@ -31,10 +31,12 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
   45/45 + 11/11 trips, Ronda→Algeciras 9339 s (1.68×) → 8749 s (1.57×), no other trip changed. `cbench15`–`cbench17` and
   `cbench12`–`cbench14` (earlier failed experiments, 4 trips into Valencia-Nord) had their heavy trees removed to save
   disk after recording results in logs and `PLAN.md` (`_gen.log`/`_trips.log` kept). **Latest verified reference:
-  `cbench18`** (`s3mem` + `A3_CLASS1` + level-1 class-5/6 reclass to class 3, 45/45 + 11/11 trips, Ronda 1.57×,
-  Girona→Vic 1.23×); **latest verified reference `cbench19`** (`753e68b`, `cbench18` + level-1 bridge copies:
-  56/56 trips, level-2 `f2` identical to `cbench18`, unblocks `level2` course changes on the 4 Valencia-Nord
-  trips).
+  `cbench21`** (`3c9da6a` = `cbench19` `753e68b` + level-3 `f2` sync `b15c8c2` + level-1 `list 2` from level-2 `list 3`
+  `9f4be8a` + sea-island L1 preservation `3c9da6a`, full 18-chunk build from card in plan order: all 18 chunks
+  converter-accepted `{'ok': 275..328}` with 0 errors, **56/56 mainland trips + 5/5 Ibiza trips = 61/61 finish**).
+  Vs `cbench19` (the previous reference, `753e68b` bridge copies, 56/56 mainland) 55/56 mainland trips are
+  identical and only `Sagunt->Valencia` changed 1,584 -> 1,587 s (same 24.5 km, still 0.97x card); Ibiza's
+  `Ibiza-ayto -> SanAntonio-ayto` (previously no route `9 -> 6`) now takes 1,662 s (card 1,755 s). Unit tests 51/51.
 - One chunk (blocks only): `init` a new dir, copy that chunk's pkl, run `gen <d> cells N` (1–3 min). Trip results on a
   partial rebuild over another tree inherit that tree's seams; `bench.py` trips on it are indicative only.
   Note: to reproduce a bench's chunk N byte-for-byte, run its preceding chunks in plan order first (e.g. `6 7 10`, not
@@ -162,9 +164,13 @@ python $G/gen/bench.py gen <d> cells 6 7 10 11 12 16 19 20 21 22 48 49 50 51 52 
          parity). `chain40` also left a 5-link isolated `s4` island in `TM` on chunk 21 (causing the 4 Valencia failures
          before bridge copies). Adding `sub[::-1]` for `bw` in `course_whole` (`bwfix` — `bw` pieces are already reversed,
          concatenating `sub` forward zig-zags) cured Tolosa under `chain40` (4,363 -> 1,770 s = 1.08x vs `HEAD` 1,773 s);
-         **`HEAD` `level2` + `bwfix` alone is still untested** (clean low-risk candidate). `seqfill` (inserting `j` links
-         to sew `seq` gaps) and `pc50`/`pc75` (partial-`j` overlap filters) were also tested and rejected (worse La Linea /
-         Valencia, or ~no effect).
+         `bwfix` alone on `HEAD` `level2` was tested afterwards and also rejected (neutral on Valencia/Tolosa groups,
+         `Estepona->Marbella` 1,676 -> 1,844 s on chunk 103). `seqfill` (inserting `j` links to sew `seq` gaps) and
+         `pc50`/`pc75` (partial-`j` overlap filters) were also tested and rejected (worse La Linea / Valencia, or
+         ~no effect). **`onec` (`seq_of` single course `fw`/`bwR` with `fl = 0`, dropping the LCS `0x2000`/`0x4000`
+         merge to match card's `list 3` flags)** was also tested in isolated A/B and **rejected**: neutral on chunk 103
+         (5/5 identical), but `Xativa->Valencia-Nord` worsened 3,478 s (1.01x) -> 3,929 s (1.14x, +13.7 km) because
+         dropping the LCS branch also dropped `bw`-only L1 links from `list 3` and changed `par`/`list 2` ownership.
 
          **Level-3 network layer in `nav00001.dat` (newly mapped)**: ProcNav climbs levels 0..3 (`L*0 <- L*1 <- L*2 <-
          D*3 <- D*2 <- D*1 <- D*0`; `procnav_emu_README.md`). `nav00001.dat` has 32 link blocks: **30 level-2 blocks**

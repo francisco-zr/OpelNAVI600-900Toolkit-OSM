@@ -343,8 +343,18 @@ Sections identified so far (bit of the section mask):
       level-1 copies/externals out of the new level-1 network, and renumbers kept list 2 values and the list 3
       of kept level-1 instances.
 - **Level 2 (`nav00001.dat`) over level 1: the same structure one level up.** A level-2 link's list 3 names
-  level-1 links (`u16 number | 0x8000 reversed | 0x2000/0x4000 carriageway`, `u16` index into the level-2
-  block's section 2), in the link's direction.
+  level-1 links (`u16 number`, `u16` index into the level-2 block's section 2), in the link's direction.
+  - **Flags of `list 3` entries `t` at level 2** (Confirmed on all `list 3` entries of level-2 blocks in IBE's
+    `nav00001.dat`): `t` high bits (`t & 0xfc00`) are **only** `0x0000`, `0x0400`, `0x8000` or `0x8400` for
+    level-2 instances of kind 0/4, and `0x0c00` or `0x8c00` for level-2 instances of kind 5 (`0x8000` =
+    reversed direction). The `0x400`/`0xc00` bits follow **the kind of the target level-1 instance in child
+    main block `m`**, as in `list 4` (kind 0 owner → 0, kind 4 copy → `0x400`, kind 5 external → `0xc00`), not
+    carriageway bits (`0x2000`/`0x4000` occur **0** times in card level-2 `list 3`, against 4,377 such entries
+    on owners in `cbench19`). Exact cross-tab `(kind_L2, kind_L1_target, t & 0xfc00)`: `(0,0,0x0)` 5,893,
+    `(0,0,0x8000)` 7,004, `(0,4,0x400)` 457, `(0,4,0x8400)` 612, `(4,0,0x0)` 457, `(4,0,0x8000)` 612,
+    `(4,4,0x400)` 392, `(4,4,0x8400)` 702, `(5,5,0xc00)` 833, `(5,5,0x8c00)` 307. Level-2 owners and copies
+    list only level-1 instances of kind 0 and 4; level-2 externals (`kind 5`) list only level-1 externals
+    (`kind 5`).
   - **List 2 of level-1 instances = inverse of level-2 list 3** (Confirmed on all level-2 blocks of IBE's
     `nav00001.dat`: 16,129 of 16,129 member entries match exactly, and no level-1 instance is listed by more
     than one level-2 instance). For a member entry `(t, ci)` in `list 3` of level-2 instance `(b, k)` (`k`

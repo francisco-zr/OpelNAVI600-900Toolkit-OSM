@@ -224,23 +224,25 @@ s and about 1.5 GB of memory; `gen_route_test.py` runs as many processes as free
 - The radio's route list is a linked list (`rcalc/route_list.py`); with both start directions it holds one
   route per direction.
 - Iberia (2027-01-02): the generator runs chunk by chunk over the whole peninsula (`gen/bench.py`,
-  `gen/gen_iberia.py`). On the 18-chunk bench built from the card (`cbench19`, commit `753e68b`), all 56 trips
-  finish (45/45 and 11/11), most within 0.8–1.2× the card's time. A level-1 link's `f2` equals the sum of the
-  `f2` of its `list 3` members (`s3mem` leaves out junction-area `f1` bit-13 links), level-1 owners avoid class
-  5/6 links as on the card (reclassed to class 3), level-1 bridge copies join small disconnected level-1 node
-  islands inside each main block so the one-main-block `D1` search reaches `list 2` externals (without them,
-  changing `level2` courses broke 4 trips into Valencia-Nord; exact trace and fix in `PLAN.md`), level-2 `f2`
-  outliers shrank against `cbench10` (`<0.5×` 127 → 66, `>=2×` 96 → 46, `1.25–2×` 144 → 102), and the eight
-  `primary A-3xx` refs that are class 1 on the card get class 1 (`A3_CLASS1`), and level-3 link `f2` in
-  `nav00001.dat` is resynced in place to the rebuilt level-2 `f2` (the level-3 blocks themselves are not
-  rebuilt; `level2.l3_f2_block_patches`). The full map is not built yet.
+  `gen/gen_iberia.py`). On the 18-chunk bench built from the card (`cbench21`, commit `3c9da6a`), all 56 mainland
+  trips finish (45/45 and 11/11, 55 of them identical to `cbench19` and the 56th 3 s slower at 0.97×) and all 5
+  Ibiza check trips finish (Ibiza → San Antonio in 1,662 s vs card's 1,755 s; previously failed `9 → 6`), most
+  within 0.8–1.2× the card's time. A level-1 link's `f2` equals the sum of its `list 3` members' `f2` (`s3mem`
+  leaves out junction-area `f1` bit-13 links), level-1 owners avoid class 5/6 links as on the card (reclassed to
+  class 3), level-1 bridge copies join small disconnected level-1 node islands inside each main block so the
+  one-main-block `D1` search reaches `list 2` externals (without them, changing `level2` courses broke 4 trips
+  into Valencia-Nord; exact trace and fix in `PLAN.md`), level-2 `f2` outliers shrank against `cbench10` (`<0.5×`
+  127 → 66, `>=2×` 96 → 46, `1.25–2×` 144 → 102), the eight `primary A-3xx` refs that are class 1 on the card get
+  class 1 (`A3_CLASS1`), level-3 link `f2` is resynced to rebuilt level-2 `f2`, level-1 `list 2` of member links
+  follows the card's level-2 `list 3` inverse rule, and sea-separated islands (no non-ferry road to outer blocks)
+  keep their own level-1 network instead of being pruned off mainland `'OUT'`. The full map is not built yet.
   Open (details, exact traces and failed experiment pitfalls in `PLAN.md`):
-  - some level-2 `f2` remain outliers and `344064:125` failed its course (kept card's `f2`); cutting level-2
-    guides only at >40 m gaps between detail-member polylines (`chain40`) improved offline proxies but worsened
-    real trips and was rejected;
-  - Buñol → Valencia 1.41× (route stays on level-1 streets past the A-3 entry and climbs to Llíria on level 2
-    instead of taking the A-3 level-2 course), Ronda 1.57× (was 1.68×; still a long detour in km),
-    Tolosa 1.26×, Girona → Vic 1.23× (was 1.32× in `cbench11`, 1.22× in `cbench10`).
+  - some level-2 `f2` remain outliers and `344064:125` failed its course (kept card's `f2`); `chain40`, `bwfix`
+    and `onec` (`seq_of` single course) improved format/proxy metrics but worsened real trips in isolated A/B
+    and were rejected;
+  - Ronda → Algeciras 1.57× (8,743 s, 166.5 km — big detour in km), Buñol → Valencia 1.41× (3,591 s vs 2,554 s;
+    takes an `L0 → L1 → L0` route that stays on L0 streets past the A-3 entry and climbs to L1 near `-0.705`
+    going north via Llíria on level 1), Tolosa → Donostia 1.26×, Girona → Vic 1.23×.
 - Open:
   - Some blocks drop real roads to keep the original block size. The fix is to resize blocks, which changes
     their keys in sections 1/2/3, in other tiles and in `map/*.tci`.
